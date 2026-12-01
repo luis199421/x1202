@@ -308,6 +308,13 @@ board. The script talks to it through:
 
 * Battery %, cell voltage and a health label (Full / High / Medium / Low / Critical).
 * Whether it's **plugged in, charging, full, or on battery**.
+* **A check of the fuel gauge:** the % comes from the MAX17048 chip's own estimate (the
+  board's 4 LEDs only look at the voltage, and charging lifts it, so trust the %). If the
+  % is far from what the voltage says (for example 18 % at 4.05 V, about 85 %) for 2
+  minutes while the battery isn't charging, the window says so, the battery guard lets
+  the chip estimate again by itself (at most every 6 hours), and a "critical" warning
+  goes by the voltage instead. A low % only shuts the Pi down when the voltage is low
+  too (below 3.80 V), so a confused gauge can't shut down a full battery.
 * **Time left on battery** or **time until full**. The board has no current sensor,
   so the script works this out from how fast the % changes over the last 5 minutes. It
   also uses the MAX17048's own charge-rate register when the chip has one. It shows
@@ -633,6 +640,7 @@ After `install.sh`, you can write `pi5_energyplan.py` instead of
 | `sudo python3 pi5_energyplan.py --power-limit 6` | Pi 5: keep the power use under 6 W (`off` = no limit; `'{"watts": 6, "gpu": false}'` leaves the GPU alone). See [Power limit](#power-limit-pi-5) |
 | `python3 pi5_energyplan.py --battery` | Live battery readout every 3 s (Ctrl+C to stop) |
 | `python3 pi5_energyplan.py --monitor [SECONDS]` | Full UPS and Pi report, refreshed in place (Ctrl+C to stop) |
+| `sudo python3 pi5_energyplan.py --gauge-reset` | The battery % is clearly wrong for the cell voltage: let the fuel gauge estimate it again (also **More… → Recalibrate fuel gauge**) |
 | `sudo python3 pi5_energyplan.py --charge-full on` | Charge to 100 % once, then back to the limit (`off` cancels) |
 | `sudo python3 pi5_energyplan.py --usb-5v-when-off on` | Keep the 5 V outputs on after shutdown (`off` = turn them off) |
 | `sudo python3 pi5_energyplan.py --eeprom-setup` | Set Geekworm's bootloader settings |
@@ -820,6 +828,7 @@ over, then compare every managed file byte for byte.
 | Message about 5 A capability, or USB devices without power | The bootloader needs `PSU_MAX_CURRENT=5000`: run the installer again with the bootloader option on, then reboot. |
 | Under-voltage warnings | Check the adapter, cables, load and pogo-pin contact. `PSU_MAX_CURRENT` doesn't fix a weak supply. |
 | Installer warns about Geekworm scripts | Stop them and remove them from autostart, cron or rc.local. Only one program may control the UPS pins. |
+| **The battery % doesn't match the X1202's 4 LEDs** (e.g. 18 % with all 4 LEDs on) | Trust the % in the window. The LEDs are a simple indicator on the board that only looks at the cell voltage, and charging lifts that voltage, so with the adapter plugged in they often show 4 LEDs long before the battery is full; no program can change them. The % comes from the fuel gauge (MAX17048), which follows the charge much better. Only if the % is clearly wrong for the cell voltage ("Cell … V": about 4.0 V or more is nearly full, 3.6 V is nearly empty) while not charging, the window says so and offers **More… → Recalibrate fuel gauge** (`sudo pi5_energyplan.py --gauge-reset`); the battery guard also does that by itself. |
 | Battery shows "Plugged in" but never "Charging" | Run `python3 pi5_energyplan.py --charge-debug`. If it says the adapter is too weak, use a stronger supply: the Pi and the charger share it. |
 | **The governor is always `powersave` after starting** | The Raspberry Pi kernel starts in `powersave`; older versions only changed it if you had saved a plan. Version 2.0.0 installs the boot service with the program, and sets your saved plan, or **Performance** with no saved plan, at every boot. `pi5_energyplan.py --status` shows who set the governor: `battery saver on` means it's on battery below the saver level (UPS settings); `not set … since boot` means the boot service didn't run (`systemctl status pi5-energyplan`). |
 | **Sound (or another device) stopped working after an update** | Versions before 2.0.0 had a bug: a line added at the **end** of `config.txt` (audio HAT guides say "add `dtoverlay=…` at the end") was moved into the section above the plan block when the block was rewritten. On a stock Raspberry Pi OS file that's `[cm5]`, which a Pi 5 ignores, so the line stopped working. Version 2.0.0 keeps such lines under `[all]`, and its update **repairs** files the old versions changed, then says *"config.txt repaired: … moved back under [all]"*. Reboot afterwards. The file before the repair is kept as `config.txt.before-repair`. To check by hand: `diff /boot/firmware/config.txt.energyplan.bak /boot/firmware/config.txt`. If audio is still off, check the output device (`wpctl status`, or right-click the speaker icon in the taskbar): updates of Raspberry Pi OS itself can change the default output, for example between the two HDMI ports. |
@@ -860,7 +869,7 @@ The installer test for the menu entry and panel icon needs a throwaway user:
 `sudo INSTALL_TEST_USER=someuser sh tests/run_sim_tests.sh`. To run some tests only:
 `sudo TESTS="TestUps TestNothingTwice" sh tests/run_sim_tests.sh`.
 
-The 148 tests cover:
+The 152 tests cover:
 
 * **Plans:** applying each kind of plan, the live sysfs changes and governor fallback,
   `config.txt` editing (backup, commenting out conflicting lines, only `[all]`/`[pi5]`
@@ -868,6 +877,10 @@ The 148 tests cover:
   `--set-governor`, `--set-fan` and `--update`.
 * **Battery:** reading and clamping, time-left and time-to-full estimates, UPS-settings
   validation.
+* **Fuel gauge check:** the voltage curve; a % far from the voltage is only doubted while
+  not charging; the guard re-estimates it once (not every loop) and never shuts down a
+  full battery on a confused 18 %; `--gauge-reset`; the window's note and button, and no
+  false "critical" warning.
 * **Battery guard:** a full scenario (charge pause at 80 % and resume at 74 %, saver on
   at 45 % on battery, shutdown at 19 % after 3 readings, cancel and plan restored when
   power returns), the outage timer, the low-voltage floor, no shutdown on mains, and

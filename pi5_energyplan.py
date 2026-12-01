@@ -661,6 +661,25 @@ def fmt_hours(h):
     return f"{mins} min" if mins < 60 else f"{mins // 60} h {mins % 60:02d} min"
 
 
+# A Li-ion cell's voltage at rest for each charge level (typical 18650 curve). The
+# fuel gauge's % should roughly agree; the X120x LEDs also go by the voltage.
+VOLT_SOC = [(3.30, 0), (3.50, 5), (3.60, 10), (3.65, 20), (3.70, 30), (3.75, 40),
+            (3.80, 50), (3.85, 60), (3.92, 70), (4.00, 80), (4.10, 90), (4.20, 100)]
+GAUGE_DOUBT = 40       # % apart from the voltage estimate: the gauge is off
+GAUGE_DOUBT_S = 120    # ... for this long, while not charging
+LOW_SOC_MAX_V = 3.80   # a cell really at the shutdown % is below this, even resting
+
+
+def soc_from_volt(volt):
+    """Rough charge % from the cell voltage at rest."""
+    if volt <= VOLT_SOC[0][0]:
+        return 0.0
+    for (v0, s0), (v1, s1) in zip(VOLT_SOC, VOLT_SOC[1:]):
+        if volt <= v1:
+            return s0 + (s1 - s0) * (volt - v0) / (v1 - v0)
+    return 100.0
+
+
 class Battery:
     """Reads the X120x fuel gauge and estimates time left / time to full."""
     WINDOW = 300      # seconds of history used for the rate estimate
@@ -673,6 +692,18 @@ class Battery:
         self.hist = deque()
         self.last_ac = "unset"
         self.has_crate = False
+        self.doubt_since = None
+
+    def quick_start(self):
+        """Ask the MAX17048 to estimate the charge again from the cell voltage right
+        now (QuickStart, MODE register). It forgets its drifted estimate."""
+        if not self._connect():
+            raise RuntimeError(self.err)
+        w = 0x4000
+        self.bus.write_word_data(UPS_I2C_ADDR, 0x06, ((w & 0xFF) << 8) | (w >> 8))
+        time.sleep(1.5)                  # the chip needs about a second
+        self.hist.clear()
+        self.doubt_since = None
 
     def _word(self, reg):
         w = self.bus.read_word_data(UPS_I2C_ADDR, reg)
@@ -740,7 +771,19 @@ class Battery:
         soc = min(max(soc_raw, 0.0), 100.0)
         info = {"ok": True, "soc": soc, "volt": volt, "ac": ac, "rate": rate}
         info.update(self._describe(soc, ac, rate))
-        self._apply_guard(info, read_guard_status())
+        g = read_guard_status()
+        # Does the gauge's % fit the cell voltage? Only judged while the cell isn't
+        # being charged (charging lifts the voltage): on battery, or charging paused.
+        est = soc_from_volt(volt)
+        resting = ac == 0 or (g and g.get("charging_allowed") is False)
+        if resting and abs(soc - est) >= GAUGE_DOUBT:
+            self.doubt_since = self.doubt_since or now
+        elif not resting or abs(soc - est) < GAUGE_DOUBT / 2:
+            self.doubt_since = None
+        info["volt_soc"] = est
+        info["gauge_doubt"] = bool(self.doubt_since and now - self.doubt_since >=
+                                   GAUGE_DOUBT_S)
+        self._apply_guard(info, g)
         return info
 
     @staticmethod
@@ -831,6 +874,26 @@ def watch_battery():
             time.sleep(REFRESH_MS / 1000)
     except KeyboardInterrupt:
         pass
+
+
+def gauge_reset():
+    """--gauge-reset: the fuel gauge estimates the % again from the cell voltage."""
+    bat = Battery()
+    b = bat.read()
+    if not b["ok"]:
+        raise RuntimeError(b["error"])
+    g = read_guard_status()
+    charging = b["ac"] == 1 and not (g and g.get("charging_allowed") is False)
+    bat.quick_start()
+    a = bat.read()
+    if not a["ok"]:
+        raise RuntimeError(a["error"])
+    text = (f"Fuel gauge re-estimated: {b['soc']:.0f}% → {a['soc']:.0f}% "
+            f"(cell {a['volt']:.2f} V ≈ {soc_from_volt(a['volt']):.0f}% by the voltage).")
+    if charging:
+        text += (" It was charging, which lifts the voltage, so the new % may be a bit "
+                 "high: it corrects itself as the battery is used.")
+    return text
 
 
 def battery_health(volt):
@@ -1331,6 +1394,7 @@ def battery_guard():
     saver = None  # name of the saver plan while it's active
     saver_count = 0   # readings in a row that want the saver (a glitch isn't enough)
     volt_high = False
+    gauge_reset_at = 0.0
     tick = 0
     for old in OLD_CHARGE_PIN_FILES:  # forget what the older, faulty checks learned
         try:
@@ -1377,6 +1441,21 @@ def battery_guard():
                 elif saver and (b["ac"] == 1 or not cfg["saver_enabled"]):
                     log(f"Battery saver OFF: back to {restore_plan()}")
                     saver = None
+
+            # The fuel gauge's % far from what the cell voltage says, for minutes,
+            # while not charging: let it estimate again (at most every 6 hours)
+            if b["ok"] and b.get("gauge_doubt") and now - gauge_reset_at > 6 * 3600:
+                before = b["soc"]
+                try:
+                    bat.quick_start()
+                    after = bat.read()
+                    now_txt = f"{after['soc']:.0f}%" if after["ok"] else "?"
+                    log(f"Fuel gauge said {before:.0f}% at {b['volt']:.2f} V (≈ "
+                        f"{b['volt_soc']:.0f}% by the voltage): re-estimated it, now "
+                        f"{now_txt}")
+                except (OSError, RuntimeError) as e:
+                    log(f"Fuel gauge re-estimate failed: {e}")
+                gauge_reset_at = now
 
             # Overcharge watch (always on): a full cell should never pass ~4.23 V
             if b["ok"]:
@@ -1443,7 +1522,10 @@ def battery_guard():
                 # on battery with no battery reading: can't see the level, so after a
                 # while shut down safely rather than risk the power just being cut
                 blind_since = (blind_since or now) if on_batt and not b["ok"] else None
-                low = b["ok"] and ((on_batt and (soc <= cfg["min"] or volt < VOLT_FLOOR)) or
+                # the % only counts when the voltage agrees: a confused fuel gauge
+                # saying 18 % at 4.1 V must not shut down a full battery
+                soc_low = b["ok"] and soc <= cfg["min"] and volt < LOW_SOC_MAX_V
+                low = b["ok"] and ((on_batt and (soc_low or volt < VOLT_FLOOR)) or
                                    (ac is None and volt < VOLT_FLOOR))
                 low_count = low_count + 1 if low else 0   # 3 readings in a row
                 reason = None
@@ -4015,6 +4097,9 @@ class App:
 
         pm = read_pmic()
         info = [f"Cell {b['volt']:.2f} V ({battery_health(b['volt'])})"]
+        if b.get("gauge_doubt"):
+            info.insert(0, f"⚠ The % doesn't fit the cell voltage (≈ {b['volt_soc']:.0f} % "
+                           "by voltage): fuel gauge off, More… → Recalibrate fuel gauge")
         if pm.get("ext5v"):
             info.append(f"Pi input {pm['ext5v']:.2f} V")
         if pm.get("watts"):
@@ -4060,6 +4145,8 @@ class App:
         if not b["on_battery"]:
             return "", None
         soc = b["soc"]
+        if b.get("gauge_doubt"):            # judge by the voltage instead
+            soc = b.get("volt_soc", soc)
         limit = g["min"] if g and g.get("enabled") else 15
         if soc <= max(24, limit + 5):
             text, bg = "⚠ Battery critical: plug in power now", red
@@ -5051,6 +5138,9 @@ class App:
                     self.run_task("Charge test", ["--charge-test", str(m)],
                                   f"testing charging for {m} minutes", timeout=m * 60 + 180,
                                   show="Charge test")
+            buttons(box, [("Recalibrate fuel gauge", lambda: self.run_task(
+                "Fuel gauge", ["--gauge-reset"], "recalibrating the fuel gauge",
+                show="Fuel gauge"))])
             buttons(box, [("Charge test", charge_test),
                           ("Charging details", lambda: self.show_text(
                               "Charging details", self.own_output(["--charge-debug"]))),
@@ -5752,6 +5842,9 @@ def main():
                     help="live battery readout in the terminal (every 3 s)")
     ap.add_argument("--monitor", nargs="?", type=float, const=3, metavar="SECONDS",
                     help="full UPS and Pi report in the terminal, refreshed every 3 s")
+    ap.add_argument("--gauge-reset", action="store_true",
+                    help="X120x: the battery %% doesn't fit the LEDs / the cell voltage: let "
+                         "the fuel gauge estimate it again from the voltage (sudo)")
     ap.add_argument("--charge-full", choices=("on", "off"),
                     help="charge to 100 %% once, ignoring the limit until full (sudo)")
     ap.add_argument("--tray", action="store_true", help="run the panel battery icon")
@@ -5882,6 +5975,14 @@ def main():
         try:
             print(eeprom_setup())
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            sys.exit(f"Error: {e}")
+        return
+    if args.gauge_reset:
+        if os.geteuid() != 0:
+            sys.exit("Needs root: run with sudo")
+        try:
+            print(gauge_reset())
+        except (OSError, RuntimeError) as e:
             sys.exit(f"Error: {e}")
         return
     if args.charge_full:

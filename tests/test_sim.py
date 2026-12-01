@@ -589,6 +589,47 @@ class TestUps(Base):
         self.run_guard({"enabled": True}, [None] * 6)
         self.assertFalse(any(c.startswith("shutdown") for c in calls()))
 
+    def test_gauge_that_disagrees_with_the_voltage(self):
+        """The X120x LEDs show full (they go by the voltage) but the fuel gauge says 18 %."""
+        ep = self.ep
+        self.assertAlmostEqual(ep.soc_from_volt(4.20), 100)
+        self.assertAlmostEqual(ep.soc_from_volt(3.80), 50)
+        self.assertAlmostEqual(ep.soc_from_volt(3.10), 0)
+        self.assertAlmostEqual(ep.soc_from_volt(4.05), 85)
+        hw(pld=0, soc=18, volt=4.05, qs_soc=86)          # on battery, gauge confused
+        def check_no_shutdown():                         # 18 % < 20 %, but 4.05 V
+            self.assertFalse(any(c.startswith("shutdown -h") for c in calls()))
+        # 150 s until the gauge is doubted and re-estimated, then 90 s more
+        self.run_guard({"enabled": True, "min": 20}, [check_no_shutdown] * 80)
+        self.assertEqual(hw()["quickstarts"], 1)          # once, not every loop
+        self.assertEqual(hw()["soc"], 86)
+        self.assertFalse(any(c.startswith("shutdown -h") for c in calls()))
+
+    def test_gauge_doubt_only_when_not_charging(self):
+        ep = self.ep
+        ep.time = Clock(lambda: None)
+        bat = ep.Battery()
+        hw(pld=1, soc=18, volt=4.10)                     # charging lifts the voltage
+        for _ in range(60):
+            b = bat.read()
+            ep.time.sleep(3)
+        self.assertFalse(b["gauge_doubt"])
+        hw(pld=0)                                        # on battery: now it's clear
+        for _ in range(45):
+            b = bat.read()
+            ep.time.sleep(3)
+        self.assertTrue(b["gauge_doubt"])
+        self.assertGreater(b["volt_soc"], 85)
+        hw(soc=88)                                       # fits again
+        self.assertFalse(bat.read()["gauge_doubt"])
+
+    def test_gauge_reset_command(self):
+        hw(pld=1, soc=18, volt=4.10, qs_soc=89)
+        out = cli("--gauge-reset").stdout
+        self.assertIn("Fuel gauge re-estimated: 18% → 89%", out)
+        self.assertIn("It was charging", out)
+        self.assertEqual(hw()["quickstarts"], 1)
+
     def test_guard_disabled_keeps_charging_on(self):
         hw(soc=95, pin16="op dh")
         self.run_guard({"enabled": False}, [None] * 3)
@@ -3137,6 +3178,7 @@ class TestMoreWindow(Base):
                          "Battery (X120x)", "Storage", "System", "Full status", "Start test",
                          "Show log", "Cancel trial", "Charge test", "Charging details",
                          "Full UPS report", "Battery icon in the panel",
+                         "Recalibrate fuel gauge",
                          "Bootloader settings", "Remove battery guard", "Storage: off",
                          "Boot service off", "Menu entry", "Update everything"):
                 self.assertIn(want, texts)
@@ -3185,6 +3227,20 @@ class TestMoreWindow(Base):
             ctl["Charge test"].invoke()
             self.assertEqual(ran[0][0][1], ["--charge-test", "4"])
             self.assertEqual(ran[0][1]["show"], "Charge test")
+        finally:
+            app.root.destroy()
+            KEEP_TK.append(app)
+
+    def test_gauge_off_is_shown_and_isnt_critical(self):
+        cli("--ups-config", '{"enabled": true}')
+        hw(pld=0, soc=18, volt=4.05)
+        app = self.ep.App()
+        try:
+            app.battery.doubt_since = time.monotonic() - 300
+            app.update_battery()
+            self.assertIn("fuel gauge off, More… → Recalibrate fuel gauge",
+                          app.bat_info.cget("text"))
+            self.assertNotIn("critical", app.bat_banner.cget("text"))
         finally:
             app.root.destroy()
             KEEP_TK.append(app)

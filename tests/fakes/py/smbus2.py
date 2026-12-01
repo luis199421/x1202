@@ -33,5 +33,17 @@ class SMBus:
             w = 0
         return _swap(w & 0xFFFF)
 
+    def write_word_data(self, addr, reg, value):
+        with open(_HW) as f:
+            hw = json.load(f)
+        if addr != 0x36 or not hw.get("ups", True):
+            raise OSError(121, "Remote I/O error")
+        if reg == 0x06 and _swap(value) == 0x4000:   # MODE: QuickStart
+            hw["quickstarts"] = hw.get("quickstarts", 0) + 1
+            if "qs_soc" in hw:                        # what the new estimate gives
+                hw["soc"] = hw["qs_soc"]
+            with open(_HW, "w") as f:
+                json.dump(hw, f)
+
     def close(self):
         pass
