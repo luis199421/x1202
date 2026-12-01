@@ -606,38 +606,68 @@ class TestUps(Base):
         self.assertFalse(any(c.startswith("shutdown -h") for c in calls()))
 
     def test_gauge_recalibration_setting(self):
-        """UPS settings: re-estimate the % from the voltage at boot or every 5 minutes."""
+        """UPS settings: re-estimate the % from the voltage at boot or every 5 minutes,
+        only with the battery at rest (plugged in, charging paused)."""
         ep = self.ep
         self.assertEqual(ep.validate_battery_cfg({})["gauge_recal"], "boot")
         with self.assertRaises(ValueError):
             ep.validate_battery_cfg({"gauge_recal": "always"})
-        # every 5 minutes: once after a minute on battery, then only when it drifted
-        hw(pld=0, soc=57, volt=3.92, qs_soc=67)
+        # plugged in, above a 50 % limit: charging paused, the battery rests
+        hw(pld=1, soc=57, volt=3.92, qs_soc=67)
         state = {}
 
-        def drift():
+        def first():
+            state["at_4min"] = hw().get("quickstarts", 0)
+
+        def drifted():
             state["after_first"] = hw().get("quickstarts", 0)
-            hw(soc=60, qs_soc=69)                        # drifted again (9 points)
-        steps = [None] * 30 + [drift] + [None] * 140      # 90 s, then 7 minutes
-        self.run_guard({"enabled": True, "min": 10, "gauge_recal": "5min"}, steps)
+            hw(soc=60, qs_soc=68)                 # the gap moved by 7 points
+        steps = [None] * 80 + [first] + [None] * 30 + [drifted] + [None] * 130
+        self.run_guard({"enabled": True, "max": 50, "min": 10, "gauge_recal": "5min"},
+                       steps)
+        self.assertEqual(state["at_4min"], 0)     # waits 5 minutes at rest
         self.assertEqual(state["after_first"], 1)
-        self.assertEqual(hw()["quickstarts"], 2)          # not every 5 min: only drifted
-        self.assertEqual(hw()["soc"], 69)
+        self.assertEqual(hw()["quickstarts"], 2)  # then only after a new drift
+        self.assertEqual(hw()["soc"], 68)
 
     def test_gauge_recalibration_waits_for_rest(self):
-        ep = self.ep
-        # at boot, but charging: the voltage is lifted, so it waits
+        # charging: the voltage is lifted
         hw(pld=1, soc=40, volt=4.10, qs_soc=95)
-        self.run_guard({"enabled": True, "max": 100, "gauge_recal": "boot"}, [None] * 60)
+        self.run_guard({"enabled": True, "max": 100, "gauge_recal": "5min"}, [None] * 150)
         self.assertEqual(hw().get("quickstarts", 0), 0)
-        # on battery: once, after a minute, and only once per boot
-        hw(pld=0, volt=3.92, qs_soc=67)
-        self.run_guard({"enabled": True, "min": 10, "gauge_recal": "boot"}, [None] * 120)
+        # on battery: the Pi's load pulls the voltage down (3.84 V gave 50 % for ~62 %)
+        hw(pld=0, soc=62.8, volt=3.84, qs_soc=50.4)
+        self.run_guard({"enabled": True, "min": 10, "gauge_recal": "5min"}, [None] * 150)
+        self.assertEqual(hw().get("quickstarts", 0), 0)
+        # plugged in, charging paused: once per boot with "boot"
+        hw(pld=1, soc=57, volt=3.92, qs_soc=67)
+        self.run_guard({"enabled": True, "max": 50, "min": 10, "gauge_recal": "boot"},
+                       [None] * 250)
         self.assertEqual(hw()["quickstarts"], 1)
-        # "only when it's far off": nothing for a small drift
+        # "only when it's far off": nothing for a small gap
         hw(soc=60, qs_soc=67)
-        self.run_guard({"enabled": True, "min": 10, "gauge_recal": "off"}, [None] * 120)
+        self.run_guard({"enabled": True, "max": 50, "min": 10, "gauge_recal": "off"},
+                       [None] * 150)
         self.assertEqual(hw()["quickstarts"], 1)
+
+    def test_time_left_restarts_after_a_jump(self):
+        """A re-estimate (62.8 % → 50.4 %) isn't a very fast discharge."""
+        ep = self.ep
+        ep.time = Clock(lambda: None)
+        bat = ep.Battery()
+        hw(pld=0, soc=63.0, volt=3.84)
+        for i in range(60):                        # slow, steady discharge
+            hw(soc=63.0 - i * 0.01)
+            b = bat.read()
+            ep.time.sleep(3)
+        self.assertIn("left", b["eta"])
+        hw(soc=50.4)                               # the gauge was re-estimated
+        b = bat.read()
+        self.assertEqual(b["eta"], "Time left: estimating…")
+        for _ in range(10):
+            ep.time.sleep(3)
+            b = bat.read()
+        self.assertNotIn("min left", b["eta"])     # no "21 min left" from the jump
 
     def test_gauge_doubt_only_when_not_charging(self):
         ep = self.ep

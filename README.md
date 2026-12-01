@@ -316,11 +316,14 @@ board. The script talks to it through:
   goes by the voltage instead. A low % only shuts the Pi down when the voltage is low
   too (below 3.80 V), so a confused gauge can't shut down a full battery.
 * **Regular re-estimates** (UPS settings → *Recalibrate the battery % from the voltage*):
-  **at every boot** (the default) or **every 5 minutes**. Always only while the battery
-  isn't charging, because charging lifts the voltage: on battery after a minute, or
-  after 5 minutes with charging paused by the charge limit. Every 5 minutes only acts
-  when the % has drifted 5 points or more from the voltage, so the gauge isn't reset
-  for nothing.
+  **at every boot** (the default) or **every 5 minutes**. Only with the battery **at
+  rest for 5 minutes: plugged in and not charging** (charging paused by the charge
+  limit, or the charger done). Charging lifts the voltage, and on battery the Pi's load
+  pulls it down: a re-estimate then gives a % that's too high or too low (on battery,
+  3.84 V gave 50 % instead of about 62 %). Every 5 minutes only acts when the gap
+  between the % and the voltage changed by 5 points or more since the last re-estimate.
+* **Time left after a re-estimate:** a jump in the % (more than 2 points in a few
+  seconds) restarts the time estimate instead of being read as a very fast discharge.
 * **Time left on battery** or **time until full**. The board has no current sensor,
   so the script works this out from how fast the % changes over the last 5 minutes. It
   also uses the MAX17048's own charge-rate register when the chip has one. It shows
@@ -683,7 +686,7 @@ After `install.sh`, you can write `pi5_energyplan.py` instead of
 | `saver_below` | 15–100 (100 = as soon as power goes out) | 50 |
 | `saver_plan` | `"Underclock"` or `"Eco"` | `"Underclock"` |
 | `usb_5v_when_off` | `true` = 5 V outputs stay on after shutdown (`POWER_OFF_ON_HALT=0`) | `false` |
-| `gauge_recal` | Re-estimate the battery % from the cell voltage: `"off"` (only when it's far off), `"boot"` (also once after every boot), `"5min"` (also every 5 minutes when it drifted 5 points or more). Only while not charging | `"boot"` |
+| `gauge_recal` | Re-estimate the battery % from the cell voltage: `"off"` (only when it's far off), `"boot"` (also once after every boot), `"5min"` (also every 5 minutes when it drifted 5 points or more). Only plugged in and not charging | `"boot"` |
 
 ---
 
@@ -880,7 +883,7 @@ The installer test for the menu entry and panel icon needs a throwaway user:
 `sudo INSTALL_TEST_USER=someuser sh tests/run_sim_tests.sh`. To run some tests only:
 `sudo TESTS="TestUps TestNothingTwice" sh tests/run_sim_tests.sh`.
 
-The 155 tests cover:
+The 156 tests cover:
 
 * **Plans:** applying each kind of plan, the live sysfs changes and governor fallback,
   `config.txt` editing (backup, commenting out conflicting lines, only `[all]`/`[pi5]`
@@ -890,8 +893,10 @@ The 155 tests cover:
   validation.
 * **Panel icon:** the % with one decimal, the short time left / to full / to the limit,
   and ">2d" or nothing while estimating.
-* **Fuel gauge check:** the regular re-estimate (at boot once, every 5 minutes only
-  after a drift, never while charging, nothing with "off" for a small drift); the voltage curve; a % far from the voltage is only doubted while
+* **Fuel gauge check:** the regular re-estimate (only plugged in with charging paused,
+  after 5 minutes at rest; at boot once, every 5 minutes only after the gap moved; never
+  while charging or on battery; nothing with "off" for a small drift); the time left
+  restarting after a jump in the %; the voltage curve; a % far from the voltage is only doubted while
   not charging; the guard re-estimates it once (not every loop) and never shuts down a
   full battery on a confused 18 %; `--gauge-reset`; the window's note and button, and no
   false "critical" warning.

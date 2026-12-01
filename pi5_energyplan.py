@@ -705,6 +705,7 @@ class Battery:
     WINDOW = 300      # seconds of history used for the rate estimate
     MIN_SPAN = 90     # need this much history before showing a time
     DEADBAND = 0.3    # %/h treated as "not changing"
+    JUMP = 2.0        # % between two readings a few seconds apart: a re-estimate
 
     def __init__(self):
         self.bus = None
@@ -781,6 +782,8 @@ class Battery:
         if ac != self.last_ac:  # plugged / unplugged: old trend no longer valid
             self.hist.clear()
             self.last_ac = ac
+        if self.hist and abs(soc_raw - self.hist[-1][1]) > self.JUMP:
+            self.hist.clear()   # the gauge was re-estimated: the old trend means nothing
         self.hist.append((now, soc_raw))
         while self.hist and now - self.hist[0][0] > self.WINDOW:
             self.hist.popleft()
@@ -953,13 +956,16 @@ DEFAULT_BATTERY_CFG = {"enabled": False, "max": 80, "min": 20,
                        "saver_enabled": False, "saver_below": 50, "saver_plan": "Underclock",
                        "usb_5v_when_off": False, "gauge_recal": "boot"}
 # Re-estimating the fuel gauge's % from the cell voltage (MAX17048 QuickStart), only
-# while the battery isn't charging (charging lifts the voltage): "off" = only when the
-# % is far off, "boot" = also once after every boot, "5min" = also every 5 minutes when
-# the % has drifted 5 points or more from the voltage.
+# with the battery at rest: plugged in and not charging (charging paused by the limit,
+# or the charger done). Charging lifts the voltage, and on battery the Pi's load pulls
+# it down, so both would give a wrong %. "off" = only when the % is far off, "boot" =
+# also once after every boot, "5min" = also every 5 minutes when the gap between the %
+# and the voltage changed by 5 points or more since the last re-estimate (the chip's
+# own voltage curve differs a little from ours, so the gap itself isn't compared).
 GAUGE_RECAL_CHOICES = [("off", "Only when it's far off"), ("boot", "At every boot"),
                        ("5min", "Every 5 minutes")]
 GAUGE_RECAL_DRIFT = 5            # points from the voltage before a 5-minute re-estimate
-GAUGE_SETTLE_S = {"battery": 60, "paused": 300}   # rest this long first
+GAUGE_SETTLE_S = 300             # s at rest first: the voltage settles slowly
 SAVER_PLANS = [("Underclock", "Underclock · 1.5 GHz · powersave"),
                ("Eco", "Eco · 1.8 GHz · conservative")]
 # 0.25 = 15 s: "shut down when the power goes", with a short debounce for glitches
@@ -1426,7 +1432,7 @@ def battery_guard():
     volt_high = False
     gauge_reset_at = 0.0
     recal_done, gauge_recal_at = False, 0.0   # "at every boot" = once per guard start
-    rest_since, rest_kind = None, None
+    rest_since, recal_gap = None, None
     tick = 0
     for old in OLD_CHARGE_PIN_FILES:  # forget what the older, faulty checks learned
         try:
@@ -1474,20 +1480,19 @@ def battery_guard():
                     log(f"Battery saver OFF: back to {restore_plan()}")
                     saver = None
 
-            # Re-estimate the % from the voltage as chosen in the UPS settings, once
-            # the battery has rested: on battery for a minute, or charging paused
-            # for 5 minutes (the voltage drops back slowly after charging)
-            rest = "battery" if b["ok"] and b["ac"] == 0 else \
-                "paused" if b["ok"] and charging is False else None
-            rest_since = (rest_since or now) if rest and rest == rest_kind else \
-                (now if rest else None)
-            rest_kind = rest
-            if rest and now - rest_since >= GAUGE_SETTLE_S[rest] and \
-                    cfg["gauge_recal"] != "off":
-                drift = abs(b["soc"] - b["volt_soc"])
+            # Re-estimate the % from the voltage as chosen in the UPS settings, with
+            # the battery at rest for 5 minutes: plugged in and not charging
+            # (paused by the limit, or the charger done)
+            rest = b["ok"] and b["ac"] == 1 and (
+                charging is False or                     # paused by the charge limit
+                (b["soc"] >= 95 and not b["charging"] and b.get("rate") is not None
+                 and abs(b["rate"]) < Battery.DEADBAND))  # the charger is done: full
+            rest_since = (rest_since or now) if rest else None
+            if rest and now - rest_since >= GAUGE_SETTLE_S and cfg["gauge_recal"] != "off":
+                gap = b["soc"] - b["volt_soc"]
                 due = (cfg["gauge_recal"] in ("boot", "5min") and not recal_done) or \
                     (cfg["gauge_recal"] == "5min" and now - gauge_recal_at >= 300 and
-                     drift >= GAUGE_RECAL_DRIFT)
+                     recal_gap is not None and abs(gap - recal_gap) >= GAUGE_RECAL_DRIFT)
                 if due:
                     try:
                         bat.quick_start()
@@ -1501,6 +1506,8 @@ def battery_guard():
                         log(f"Fuel gauge re-estimate failed: {e}")
                     recal_done, gauge_recal_at = True, now
                     b = bat.read()
+                    if b["ok"]:      # the chip's curve vs ours, right after it
+                        recal_gap = b["soc"] - b["volt_soc"]
 
             # The fuel gauge's % far from what the cell voltage says, for minutes,
             # while not charging: let it estimate again (at most every 6 hours)
@@ -4348,10 +4355,11 @@ class App:
         recal_lbl = dict(GAUGE_RECAL_CHOICES)
         vrecal = tk.StringVar(value=recal_lbl.get(cfg["gauge_recal"], recal_lbl["boot"]))
         menu("Recalibrate the battery % from the voltage", vrecal, GAUGE_RECAL_CHOICES)
-        self._label(win, "Only while it isn't charging (charging lifts the voltage): on "
-                         "battery after a minute, or after 5 minutes with charging paused. "
-                         "'Every 5 minutes' only re-estimates when the % has drifted 5 "
-                         "points or more.", 8, MUTED, wraplength=380,
+        self._label(win, "Only with the battery at rest for 5 minutes: plugged in and not "
+                         "charging (paused by the limit, or full). Charging lifts the "
+                         "voltage and the Pi's load on battery pulls it down, so both would "
+                         "give a wrong %. 'Every 5 minutes' only re-estimates when the % has "
+                         "drifted 5 points or more.", 8, MUTED, wraplength=380,
                     justify="left").pack(anchor="w")
 
         # Battery saver
