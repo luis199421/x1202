@@ -60,7 +60,7 @@ Architecture: all
 Maintainer: luis199421 <luis199421@users.noreply.github.com>
 Installed-Size: $SIZE
 Depends: python3, python3-tk, python3-smbus2 | python3-smbus, i2c-tools, raspi-utils | libraspberrypi-bin, python3-gi, gir1.2-gdkpixbuf-2.0, pkexec | policykit-1
-Recommends: librsvg2-common, python3-libgpiod, gpiod, rpi-eeprom, stress-ng
+Recommends: librsvg2-common, python3-libgpiod, gpiod, rpi-eeprom, stress-ng, ethtool
 Section: utils
 Priority: optional
 Homepage: https://github.com/${repo:-luis199421/x1202}

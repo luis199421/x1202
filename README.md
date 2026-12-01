@@ -260,6 +260,25 @@ shows the power use (orange when the limit is holding the CPU back), and `--stat
 
 ![Power limit](docs/power-limit.png)
 
+### Wake-on-LAN
+
+**More… → Wake-on-LAN** (or `pi5_energyplan.py --wol`) shows what a Wake-on-LAN app on
+your phone or PC needs: the Pi's **MAC address**, its **IP address**, the **broadcast
+address** and the **port (9, UDP)**. **Wake-on-LAN on** (`sudo pi5_energyplan.py --wol
+on`) turns it on with `ethtool` and sets it again at every boot (`pi5-wake-on-lan.service`;
+NetworkManager's setting too); **off** undoes it. `--status` shows the state.
+
+* It needs a **network cable**: Wi-Fi can't wake a Pi.
+* It needs an Ethernet chip that can listen for the "magic packet" and that **keeps power
+  after shutdown**. The program asks the chip (`ethtool`, "Supports Wake-on") and says
+  so plainly when it can't; the Raspberry Pi 4's chip, for example, refuses. If yours
+  can, set UPS settings → *After shutdown, the Pi's 5 V outputs* to **Stay on**, shut
+  down and try the app once.
+* If the chip can't, other ways to start the Pi: the power button (the Pi's or the
+  X1202's), or a wake-up at a set time with the Pi 5's clock:
+  `echo +3600 | sudo tee /sys/class/rtc/rtc0/wakealarm` and shut down (wakes in 1 hour).
+* Give the Pi a fixed IP address in your router, so the app always finds it.
+
 ### Live status
 
 The window and `--status` show the CPU temperature (with a 4.5-minute graph in the
@@ -653,6 +672,7 @@ After `install.sh`, you can write `pi5_energyplan.py` instead of
 | `sudo python3 pi5_energyplan.py --power-limit 6` | Pi 5: keep the power use under 6 W (`off` = no limit; `'{"watts": 6, "gpu": false}'` leaves the GPU alone). See [Power limit](#power-limit-pi-5) |
 | `python3 pi5_energyplan.py --battery` | Live battery readout every 3 s (Ctrl+C to stop) |
 | `python3 pi5_energyplan.py --monitor [SECONDS]` | Full UPS and Pi report, refreshed in place (Ctrl+C to stop) |
+| `python3 pi5_energyplan.py --wol` | What to put in a Wake-on-LAN app (MAC, IP, broadcast, port); `sudo … --wol on` / `off` turns it on or off. See [Wake-on-LAN](#wake-on-lan) |
 | `sudo python3 pi5_energyplan.py --gauge-reset` | The battery % is clearly wrong for the cell voltage: let the fuel gauge estimate it again (also **More… → Recalibrate fuel gauge**) |
 | `sudo python3 pi5_energyplan.py --charge-full on` | Charge to 100 % once, then back to the limit (`off` cancels) |
 | `sudo python3 pi5_energyplan.py --usb-5v-when-off on` | Keep the 5 V outputs on after shutdown (`off` = turn them off) |
@@ -706,6 +726,7 @@ After `install.sh`, you can write `pi5_energyplan.py` instead of
 | `/etc/systemd/system/pi5-energyplan.service` | Restores the plan at boot |
 | `/etc/systemd/system/pi5-battery-guard.service` | Battery guard |
 | `/etc/systemd/system/pi5-power-limit.service` | Only while the power limit is on |
+| `/etc/systemd/system/pi5-wake-on-lan.service` | Only with Wake-on-LAN on: sets it again at every boot |
 | `/etc/pi5-energyplan/power.json` | Power limit settings (and the GPU speed it chose) |
 | `/run/pi5-energyplan/power-limit.json`, `plan-limits.json` | Live power-limit status; the plan's CPU speeds it gives back |
 | `/etc/pi5-energyplan/battery.json` | UPS settings |
@@ -883,7 +904,7 @@ The installer test for the menu entry and panel icon needs a throwaway user:
 `sudo INSTALL_TEST_USER=someuser sh tests/run_sim_tests.sh`. To run some tests only:
 `sudo TESTS="TestUps TestNothingTwice" sh tests/run_sim_tests.sh`.
 
-The 156 tests cover:
+The 160 tests cover:
 
 * **Plans:** applying each kind of plan, the live sysfs changes and governor fallback,
   `config.txt` editing (backup, commenting out conflicting lines, only `[all]`/`[pi5]`
@@ -891,6 +912,9 @@ The 156 tests cover:
   `--set-governor`, `--set-fan` and `--update`.
 * **Battery:** reading and clamping, time-left and time-to-full estimates, UPS-settings
   validation.
+* **Wake-on-LAN:** the details for the app (MAC, IP, broadcast, port), on / off with the
+  boot service (never twice), a chip that can't (with the alternatives), no cable / no
+  address.
 * **Panel icon:** the % with one decimal, the short time left / to full / to the limit,
   and ">2d" or nothing while estimating.
 * **Fuel gauge check:** the regular re-estimate (only plugged in with charging paused,

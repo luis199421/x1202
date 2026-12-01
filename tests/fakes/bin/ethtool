@@ -1,0 +1,22 @@
+#!/usr/bin/python3
+"""Fake ethtool: Wake-on-LAN of the wired port. hw.json: wol_supports ("pumbg", or ""
+for a chip that can't), wol (current setting)."""
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _common as c
+
+c.log_call("ethtool")
+hw = c.load()
+args = sys.argv[1:]
+sup, now = hw.get("wol_supports", "pumbg"), hw.get("wol", "d")
+if len(args) == 1:
+    print(f"Settings for {args[0]}:\n\tSupports Wake-on: {sup or 'd'}\n\tWake-on: {now}")
+elif args[:1] == ["-s"] and args[2:3] == ["wol"]:
+    want = args[3]
+    if want != "d" and want not in sup:
+        sys.exit("Cannot set new wake-on-lan settings: Unknown error 524")
+    hw["wol"] = want
+    c.save(hw)
+else:
+    sys.exit(1)

@@ -3656,6 +3656,147 @@ def trial_summary():
 
 
 # --------------------------------------------------------------------------- #
+#  Wake-on-LAN: turn the Pi on from another device with a "magic packet"
+#  It needs an Ethernet cable (not Wi-Fi) and an Ethernet chip that stays powered
+#  and listening after shutdown. ethtool says what the chip supports; the window
+#  shows the details a Wake-on-LAN app needs.
+# --------------------------------------------------------------------------- #
+WOL_SERVICE = "pi5-wake-on-lan.service"
+WOL_UNIT_PATH = "/etc/systemd/system/" + WOL_SERVICE
+NET = "/sys/class/net"
+
+
+def ethernet_iface():
+    """The wired network interface (eth0 / end0), or None."""
+    try:
+        names = sorted(os.listdir(NET))
+    except OSError:
+        return None
+    wired = [n for n in names if n != "lo" and not os.path.exists(f"{NET}/{n}/wireless")
+             and not n.startswith(("wl", "docker", "veth", "br", "virbr", "tun", "tap"))
+             and read(f"{NET}/{n}/address")]
+    return next((n for n in wired if n.startswith(("eth", "end", "en"))), None)
+
+
+def wol_info():
+    """What a Wake-on-LAN app needs, and what this Ethernet chip can do."""
+    import ipaddress
+    import socket
+    iface = ethernet_iface()
+    info = {"iface": iface, "mac": None, "ip": None, "broadcast": None,
+            "host": socket.gethostname(), "supports": None, "now": None,
+            "cable": None, "ethtool": bool(shutil.which("ethtool"))}
+    if not iface:
+        return info
+    info["mac"] = read(f"{NET}/{iface}/address")
+    info["cable"] = read(f"{NET}/{iface}/carrier") == "1"
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", iface],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)/(\d+)(?: brd (\d+\.\d+\.\d+\.\d+))?", out)
+    if m:
+        info["ip"] = m.group(1)
+        info["broadcast"] = m.group(3) or str(ipaddress.ip_network(
+            f"{m.group(1)}/{m.group(2)}", strict=False).broadcast_address)
+    if info["ethtool"]:
+        try:
+            out = subprocess.run(["ethtool", iface], capture_output=True, text=True,
+                                 timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        sup = re.search(r"Supports Wake-on:\s*(\w+)", out)
+        now = re.search(r"^\s*Wake-on:\s*(\w+)", out, re.M)
+        info["supports"] = sup.group(1) if sup else ""
+        info["now"] = now.group(1) if now else ""
+    return info
+
+
+def wol_summary(i=None):
+    """One line for the window and --status."""
+    i = i or wol_info()
+    if not i["iface"]:
+        return "no Ethernet port found"
+    if not i["ethtool"]:
+        return "can't check: install ethtool (sudo apt install ethtool)"
+    if "g" not in (i["supports"] or ""):
+        return f"not supported by this Ethernet chip ({i['iface']})"
+    return ("on" if "g" in (i["now"] or "") else "off") + f" · {i['iface']} · {i['mac']}"
+
+
+def wol_text():
+    """--wol: the details to type into a Wake-on-LAN app."""
+    i = wol_info()
+    if not i["iface"]:
+        return "No Ethernet port found: Wake-on-LAN needs a network cable."
+    lines = ["Wake-on-LAN: put these in the app (e.g. \"Wake On Lan\" on Android / iOS)",
+             f"  Name / host  : {i['host']}",
+             f"  MAC address  : {i['mac']}",
+             f"  IP address   : {i['ip'] or '? (no IPv4 address on ' + i['iface'] + ')'}"
+             + ("   (give the Pi a fixed address in your router)" if i["ip"] else ""),
+             f"  Broadcast    : {i['broadcast'] or '255.255.255.255'}",
+             "  Port         : 9 (UDP)   (some apps use 7: both work)",
+             "",
+             f"Status: {wol_summary(i)}"]
+    if i["cable"] is False:
+        lines.append(f"Note: no cable is plugged into {i['iface']}. Wake-on-LAN only works "
+                     "over a cable, not Wi-Fi.")
+    if i["ethtool"] and "g" not in (i["supports"] or ""):
+        lines.append("This Ethernet chip can't wake the Pi with a magic packet "
+                     f"(ethtool: \"Supports Wake-on: {i['supports'] or 'nothing'}\"). "
+                     "Alternatives: the X1202's or the Pi's power button, or a scheduled "
+                     "wake-up with the Pi's clock: echo +3600 | sudo tee "
+                     "/sys/class/rtc/rtc0/wakealarm, then shut down.")
+    else:
+        lines.append("It wakes the Pi only if the Ethernet chip keeps power after shutdown: "
+                     "set UPS settings → \"After shutdown, the Pi's 5 V outputs\" to "
+                     "\"Stay on\", shut down, then try the app once.")
+    return "\n".join(lines)
+
+
+def set_wol(on):
+    """--wol on|off (root): turn Wake-on-LAN on (kept at every boot) or off."""
+    i = wol_info()
+    if not i["iface"]:
+        raise RuntimeError("no Ethernet port found: Wake-on-LAN needs a network cable")
+    if not i["ethtool"]:
+        raise RuntimeError("ethtool is missing: sudo apt install ethtool")
+    if on and "g" not in (i["supports"] or ""):
+        raise RuntimeError(f"this Ethernet chip ({i['iface']}) can't wake the Pi with a "
+                           f"magic packet (ethtool: \"Supports Wake-on: "
+                           f"{i['supports'] or 'nothing'}\")")
+    r = subprocess.run(["ethtool", "-s", i["iface"], "wol", "g" if on else "d"],
+                       capture_output=True, text=True, timeout=10)
+    if r.returncode != 0:
+        raise RuntimeError("ethtool: " + ((r.stderr or r.stdout).strip() or
+                                          f"failed (code {r.returncode})"))
+    if on:      # ethtool's setting is lost at reboot: set it again at every boot
+        unit = (f"[Unit]\nDescription=Wake-on-LAN for {i['iface']} (Pi 5 Energy Plan)\n"
+                "After=network.target\n\n[Service]\nType=oneshot\n"
+                f"ExecStart={shutil.which('ethtool')} -s {i['iface']} wol g\n\n"
+                "[Install]\nWantedBy=multi-user.target\n")
+        if read(WOL_UNIT_PATH) != unit.strip():
+            write(WOL_UNIT_PATH, unit)
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+        subprocess.run(["systemctl", "enable", WOL_SERVICE], capture_output=True)
+    else:
+        subprocess.run(["systemctl", "disable", WOL_SERVICE], capture_output=True)
+        if os.path.exists(WOL_UNIT_PATH):
+            os.remove(WOL_UNIT_PATH)
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+    if shutil.which("nmcli"):   # NetworkManager: keep its own setting in line
+        r = subprocess.run(["nmcli", "-t", "-g", "GENERAL.CONNECTION", "device", "show",
+                            i["iface"]], capture_output=True, text=True, timeout=10)
+        con = r.stdout.strip()
+        if con:
+            subprocess.run(["nmcli", "connection", "modify", con, "802-3-ethernet.wake-on-lan",
+                            "magic" if on else "ignore"], capture_output=True, timeout=10)
+    return ("Wake-on-LAN on, also after every reboot.\n\n" + wol_text()) if on else \
+        "Wake-on-LAN off."
+
+
+# --------------------------------------------------------------------------- #
 #  Privilege handling for the GUI
 # --------------------------------------------------------------------------- #
 def run_privileged(name, save_config):
@@ -5264,6 +5405,17 @@ class App:
                            and self.run_task("Battery guard removed", ["--uninstall-guard"],
                                              "removing the battery guard"))])
 
+        # --- Wake-on-LAN ---------------------------------------------------------
+        box = section("Wake-on-LAN", "Turn the Pi on from your phone or PC with a network "
+                                     "cable. Now: " + wol_summary())
+        buttons(box, [("Info for the app", lambda: self.show_text(
+                          "Wake-on-LAN", self.own_output(["--wol"]))),
+                      ("Wake-on-LAN on", lambda: self.run_task(
+                          "Wake-on-LAN", ["--wol", "on"], "turning Wake-on-LAN on",
+                          show="Wake-on-LAN")),
+                      ("Wake-on-LAN off", lambda: self.run_task(
+                          "Wake-on-LAN", ["--wol", "off"], "turning Wake-on-LAN off"))])
+
         # --- storage ------------------------------------------------------------
         box = section("Storage", storage_line())
         self._label(box, "On slow storage (SD card, USB 2) with RAM to spare, keep more in "
@@ -5801,6 +5953,7 @@ def print_status():
         print(f"Pi power    : {fmt_pmic(read_pmic())}")
     if BOARD["gpu"]:
         print(f"Power limit : {power_limit_line()}")
+    print(f"Wake-on-LAN : {wol_summary()}")
     print(f"Storage     : {storage_line()}")
 
 
@@ -5946,6 +6099,9 @@ def main():
                     help="live battery readout in the terminal (every 3 s)")
     ap.add_argument("--monitor", nargs="?", type=float, const=3, metavar="SECONDS",
                     help="full UPS and Pi report in the terminal, refreshed every 3 s")
+    ap.add_argument("--wol", nargs="?", const="info", choices=["info", "on", "off"],
+                    help="Wake-on-LAN: show what to put in a Wake-on-LAN app (info), or "
+                         "turn it on / off (sudo)")
     ap.add_argument("--gauge-reset", action="store_true",
                     help="X120x: the battery %% doesn't fit the LEDs / the cell voltage: let "
                          "the fuel gauge estimate it again from the voltage (sudo)")
@@ -6078,6 +6234,17 @@ def main():
             sys.exit("Needs root: run with sudo")
         try:
             print(eeprom_setup())
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            sys.exit(f"Error: {e}")
+        return
+    if args.wol:
+        if args.wol == "info":
+            print(wol_text())
+            return
+        if os.geteuid() != 0:
+            sys.exit("Needs root: run with sudo")
+        try:
+            print(set_wol(args.wol == "on"))
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
             sys.exit(f"Error: {e}")
         return

@@ -2045,6 +2045,57 @@ class TestFailSafe(Base):
         self.assertIn("the sweet spot test is running", r.stderr)
 
 
+class TestWakeOnLan(Base):
+    def setUp(self):
+        super().setUp()
+        put("/sys/class/net/eth0/address", "d8:3a:dd:12:34:56")
+        put("/sys/class/net/eth0/carrier", 1)
+        put("/sys/class/net/wlan0/address", "d8:3a:dd:aa:bb:cc")
+        os.makedirs("/sys/class/net/wlan0/wireless")
+        put("/sys/class/net/lo/address", "00:00:00:00:00:00")
+        hw(ipv4="192.168.1.50/24", brd="192.168.1.255", wol_supports="pumbg", wol="d")
+
+    def test_info_for_the_app(self):
+        out = cli("--wol").stdout
+        for want in ("MAC address  : d8:3a:dd:12:34:56", "IP address   : 192.168.1.50",
+                     "Broadcast    : 192.168.1.255", "Port         : 9 (UDP)",
+                     "Status: off · eth0"):
+            self.assertIn(want, out)
+        self.assertIn("Wake-on-LAN : off · eth0 · d8:3a:dd:12:34:56", cli("--status").stdout)
+
+    def test_on_and_off(self):
+        out = cli("--wol", "on").stdout
+        self.assertIn("Wake-on-LAN on, also after every reboot", out)
+        self.assertIn("ethtool -s eth0 wol g", calls())
+        unit = get("/etc/systemd/system/pi5-wake-on-lan.service")
+        self.assertIn("-s eth0 wol g", unit)
+        self.assertIn("systemctl enable pi5-wake-on-lan.service", calls())
+        self.assertIn("Status: on · eth0", cli("--wol").stdout)
+        cli("--wol", "on")                                   # again: nothing twice
+        self.assertEqual(get("/etc/systemd/system/pi5-wake-on-lan.service"), unit)
+        self.assertIn("Wake-on-LAN off", cli("--wol", "off").stdout)
+        self.assertFalse(os.path.exists("/etc/systemd/system/pi5-wake-on-lan.service"))
+        self.assertEqual(hw()["wol"], "d")
+
+    def test_chip_that_cant(self):
+        hw(wol_supports="")
+        r = cli("--wol", "on", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("can't wake the Pi with a magic packet", r.stderr)
+        self.assertFalse(os.path.exists("/etc/systemd/system/pi5-wake-on-lan.service"))
+        out = cli("--wol").stdout
+        self.assertIn("not supported by this Ethernet chip", out)
+        self.assertIn("MAC address  : d8:3a:dd:12:34:56", out)   # still shown
+        self.assertIn("wakealarm", out)                          # and an alternative
+
+    def test_no_cable_and_no_address(self):
+        put("/sys/class/net/eth0/carrier", 0)
+        hw(ipv4="")
+        out = cli("--wol").stdout
+        self.assertIn("no cable is plugged into eth0", out)
+        self.assertIn("Broadcast    : 255.255.255.255", out)
+
+
 class TestPassword(Base):
     """The window's root steps: password remembered, or not asked at all if chosen."""
     HELPER = "/usr/local/bin/pi5-energyplan-root"
@@ -3261,7 +3312,7 @@ class TestMoreWindow(Base):
                          "Battery (X120x)", "Storage", "System", "Full status", "Start test",
                          "Show log", "Cancel trial", "Charge test", "Charging details",
                          "Full UPS report", "Battery icon in the panel",
-                         "Recalibrate fuel gauge",
+                         "Recalibrate fuel gauge", "Wake-on-LAN", "Info for the app",
                          "Bootloader settings", "Remove battery guard", "Storage: off",
                          "Boot service off", "Menu entry", "Update everything"):
                 self.assertIn(want, texts)
