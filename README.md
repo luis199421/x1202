@@ -260,6 +260,25 @@ shows the power use (orange when the limit is holding the CPU back), and `--stat
 
 ![Power limit](docs/power-limit.png)
 
+### Auto power-on at a set time (Pi 5)
+
+**More… → Auto power-on**: choose a time (24 h, e.g. `14:00`) and the days, then **Save
+power-on time**. From the terminal: `sudo pi5_energyplan.py --wake-at 14:00` (every day),
+`--wake-at '{"time": "14:00", "days": [0,1,2,3,4]}'` (Monday to Friday, 0 = Monday), or
+`--wake-at off`.
+
+* It uses the Pi 5's **real-time clock**: when the Pi is off, it switches it back on at
+  that time. Shut it down normally; it needs power (the adapter or the X1202) while off.
+* An alarm only rings once, so `pi5-wake-alarm.service` sets the next one at every boot
+  and again at every shutdown.
+* The bootloader needs `POWER_OFF_ON_HALT=1` and `WAKE_ON_GPIO=0` for the clock to wake
+  it (Raspberry Pi documentation); they're set for you. That also means the 5 V outputs
+  turn off after shutdown, whatever the UPS setting says, while auto power-on is on.
+* **Test (2 minutes)** (`sudo pi5_energyplan.py --wake-test`) shuts down and should turn
+  the Pi on again 2 minutes later: try it once. With the X1202 it depends on the board
+  keeping the Pi powered while it's off; if the test doesn't come back, that's why.
+* `--status` shows it: `Auto on : every day at 14:00 · next: Tue 14:00`.
+
 ### Wake-on-LAN
 
 **More… → Wake-on-LAN** (or `pi5_energyplan.py --wol`) shows what a Wake-on-LAN app on
@@ -672,6 +691,7 @@ After `install.sh`, you can write `pi5_energyplan.py` instead of
 | `sudo python3 pi5_energyplan.py --power-limit 6` | Pi 5: keep the power use under 6 W (`off` = no limit; `'{"watts": 6, "gpu": false}'` leaves the GPU alone). See [Power limit](#power-limit-pi-5) |
 | `python3 pi5_energyplan.py --battery` | Live battery readout every 3 s (Ctrl+C to stop) |
 | `python3 pi5_energyplan.py --monitor [SECONDS]` | Full UPS and Pi report, refreshed in place (Ctrl+C to stop) |
+| `sudo python3 pi5_energyplan.py --wake-at 14:00` | Pi 5: turn on by itself every day at 14:00 (`off` = never; JSON for some days). `--wake-test` tries it in 2 minutes. See [Auto power-on](#auto-power-on-at-a-set-time-pi-5) |
 | `python3 pi5_energyplan.py --wol` | What to put in a Wake-on-LAN app (MAC, IP, broadcast, port); `sudo … --wol on` / `off` turns it on or off. See [Wake-on-LAN](#wake-on-lan) |
 | `sudo python3 pi5_energyplan.py --gauge-reset` | The battery % is clearly wrong for the cell voltage: let the fuel gauge estimate it again (also **More… → Recalibrate fuel gauge**) |
 | `sudo python3 pi5_energyplan.py --charge-full on` | Charge to 100 % once, then back to the limit (`off` cancels) |
@@ -726,6 +746,7 @@ After `install.sh`, you can write `pi5_energyplan.py` instead of
 | `/etc/systemd/system/pi5-energyplan.service` | Restores the plan at boot |
 | `/etc/systemd/system/pi5-battery-guard.service` | Battery guard |
 | `/etc/systemd/system/pi5-power-limit.service` | Only while the power limit is on |
+| `/etc/systemd/system/pi5-wake-alarm.service`, `/etc/pi5-energyplan/wake.json` | Only with auto power-on: the time, and the service that sets the next alarm |
 | `/etc/systemd/system/pi5-wake-on-lan.service` | Only with Wake-on-LAN on: sets it again at every boot |
 | `/etc/pi5-energyplan/power.json` | Power limit settings (and the GPU speed it chose) |
 | `/run/pi5-energyplan/power-limit.json`, `plan-limits.json` | Live power-limit status; the plan's CPU speeds it gives back |
@@ -904,7 +925,7 @@ The installer test for the menu entry and panel icon needs a throwaway user:
 `sudo INSTALL_TEST_USER=someuser sh tests/run_sim_tests.sh`. To run some tests only:
 `sudo TESTS="TestUps TestNothingTwice" sh tests/run_sim_tests.sh`.
 
-The 160 tests cover:
+The 165 tests cover:
 
 * **Plans:** applying each kind of plan, the live sysfs changes and governor fallback,
   `config.txt` editing (backup, commenting out conflicting lines, only `[all]`/`[pi5]`
@@ -912,6 +933,9 @@ The 160 tests cover:
   `--set-governor`, `--set-fan` and `--update`.
 * **Battery:** reading and clamping, time-left and time-to-full estimates, UPS-settings
   validation.
+* **Auto power-on:** the next time (too close → tomorrow, weekdays only), every day at
+  14:00 (alarm, service, bootloader settings, never twice, the 5 V choice can't undo it,
+  off), some days, bad values, the 2-minute test, other boards, and the window's section.
 * **Wake-on-LAN:** the details for the app (MAC, IP, broadcast, port), on / off with the
   boot service (never twice), a chip that can't (with the alternatives), no cable / no
   address.

@@ -2045,6 +2045,75 @@ class TestFailSafe(Base):
         self.assertIn("the sweet spot test is running", r.stderr)
 
 
+class TestAutoPowerOn(Base):
+    ALARM = "/sys/class/rtc/rtc0/wakealarm"
+    UNIT = "/etc/systemd/system/pi5-wake-alarm.service"
+
+    def setUp(self):
+        super().setUp()
+        put(self.ALARM, "")
+
+    def test_next_time(self):
+        import datetime
+        ep = self.ep
+        every = {"time": "14:00", "days": list(range(7))}
+        mon10 = datetime.datetime(2026, 11, 30, 10, 0)            # a Monday
+        self.assertEqual(ep.next_wake(every, mon10), datetime.datetime(2026, 11, 30, 14, 0))
+        self.assertEqual(ep.next_wake(every, mon10.replace(hour=13, minute=59)),
+                         datetime.datetime(2026, 12, 1, 14, 0))  # too close: tomorrow
+        workdays = {"time": "14:00", "days": [0, 1, 2, 3, 4]}
+        fri15 = datetime.datetime(2026, 12, 4, 15, 0)
+        self.assertEqual(ep.next_wake(workdays, fri15), datetime.datetime(2026, 12, 7, 14, 0))
+        self.assertEqual(ep.days_text([0, 1, 2, 3, 4]), "Monday to Friday")
+
+    def test_every_day_at_2pm(self):
+        import datetime
+        out = cli("--wake-at", "14:00").stdout
+        self.assertIn("turns on by itself every day at 14:00", out)
+        self.assertIn("Next power-on:", out)
+        alarm = int(get(self.ALARM))
+        when = datetime.datetime.fromtimestamp(alarm)
+        self.assertEqual((when.hour, when.minute), (14, 0))
+        self.assertGreater(alarm, time.time())
+        self.assertIn("--wake-alarm-set", get(self.UNIT))          # at boot and shutdown
+        self.assertIn("ExecStop=", get(self.UNIT))
+        self.assertIn("systemctl enable pi5-wake-alarm.service", calls())
+        self.assertIn("POWER_OFF_ON_HALT=1", hw()["eeprom"])     # what the clock needs
+        self.assertIn("WAKE_ON_GPIO=0", hw()["eeprom"])
+        self.assertIn("Auto on     : every day at 14:00", cli("--status").stdout)
+        cli("--wake-at", "14:00")                                  # again: nothing twice
+        self.assertEqual(hw()["eeprom"].count("WAKE_ON_GPIO"), 1)
+        # the service sets the next alarm again
+        put(self.ALARM, 0)
+        cli("--wake-alarm-set")
+        self.assertEqual(int(get(self.ALARM)), alarm)
+        # the 5 V choice can't undo what the alarm needs
+        cli("--usb-5v-when-off", "on")
+        self.assertIn("POWER_OFF_ON_HALT=1", hw()["eeprom"])
+        # off
+        self.assertIn("Auto power-on off", cli("--wake-at", "off").stdout)
+        self.assertEqual(get(self.ALARM), "0")
+        self.assertFalse(os.path.exists(self.UNIT))
+
+    def test_some_days_bad_values_and_the_test(self):
+        out = cli("--wake-at", '{"time": "7:30", "days": [0,1,2,3,4]}').stdout
+        self.assertIn("Monday to Friday at 07:30", out)
+        for bad, why in (("25:00", "Time: HH:MM"), ('{"days": []}', "Days:")):
+            r = cli("--wake-at", bad, check=False)
+            self.assertIn(why, r.stderr)
+        out = cli("--wake-test", "2").stdout
+        self.assertIn("it should turn on again at", out)
+        self.assertTrue(any(c.startswith("shutdown -h now Auto power-on test")
+                            for c in calls()))
+        self.assertLess(int(get(self.ALARM)) - time.time(), 130)
+
+    def test_other_boards(self):
+        as_board("Raspberry Pi 4 Model B Rev 1.4", 1800000, 600000)
+        r = cli("--wake-at", "14:00", check=False)
+        self.assertIn("needs the Raspberry Pi 5's clock", r.stderr)
+        self.assertNotIn("Auto on", cli("--status").stdout)
+
+
 class TestWakeOnLan(Base):
     def setUp(self):
         super().setUp()
@@ -3313,6 +3382,7 @@ class TestMoreWindow(Base):
                          "Show log", "Cancel trial", "Charge test", "Charging details",
                          "Full UPS report", "Battery icon in the panel",
                          "Recalibrate fuel gauge", "Wake-on-LAN", "Info for the app",
+                         "Auto power-on", "Save power-on time", "Test (2 minutes)",
                          "Bootloader settings", "Remove battery guard", "Storage: off",
                          "Boot service off", "Menu entry", "Update everything"):
                 self.assertIn(want, texts)
@@ -3375,6 +3445,32 @@ class TestMoreWindow(Base):
             self.assertIn("fuel gauge off, More… → Recalibrate fuel gauge",
                           app.bat_info.cget("text"))
             self.assertNotIn("critical", app.bat_banner.cget("text"))
+        finally:
+            app.root.destroy()
+            KEEP_TK.append(app)
+
+    def test_auto_power_on_from_the_window(self):
+        put("/sys/class/rtc/rtc0/wakealarm", "")
+        app = self.ep.App()
+        try:
+            app.open_more()
+            app.root.update()
+            ctl = app.more_controls
+            ctl["wake_time"].set("99:00")
+            ctl["Save power-on time"].invoke()
+            self.assertIn("Time: HH:MM", app.msg.cget("text"))   # checked first
+            ctl["wake_time"].set("14:00")
+            for d in (5, 6):
+                ctl["wake_days"][d].set(False)                  # not at the weekend
+            ctl["Save power-on time"].invoke()
+            end = time.time() + 60
+            while (app.busy or app.result) and time.time() < end:
+                app.root.update()
+                time.sleep(0.05)
+            cfg = json.loads(get("/etc/pi5-energyplan/wake.json"))
+            self.assertEqual((cfg["enabled"], cfg["time"], cfg["days"]),
+                             (True, "14:00", [0, 1, 2, 3, 4]))
+            self.assertIn("Monday to Friday at 14:00", app.text_box.get("1.0", "end"))
         finally:
             app.root.destroy()
             KEEP_TK.append(app)

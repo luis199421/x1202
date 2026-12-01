@@ -1719,6 +1719,8 @@ EEPROM_BACKUP = STATE_DIR + "/eeprom-before.conf"
 
 def eeprom_wanted(halt_only=False):
     halt = "0" if load_battery_cfg()["usb_5v_when_off"] else "1"
+    if load_wake_cfg()["enabled"]:          # the clock can only wake it from halt
+        halt = "1"
     if halt_only:
         return {"POWER_OFF_ON_HALT": halt}
     return dict(EEPROM_SETTINGS, POWER_OFF_ON_HALT=halt)
@@ -1763,13 +1765,18 @@ def eeprom_setup(halt_only=False):
         if not found:   # PSU_MAX_CURRENT=5000 on a 3 A supply would let USB draw too much
             raise RuntimeError(f"no X120x UPS found ({why}): PSU_MAX_CURRENT=5000 is only "
                                "for a 5 A supply like the UPS, so nothing was changed")
+    return eeprom_apply(eeprom_wanted(halt_only))
+
+
+def eeprom_apply(settings):
+    """Set these bootloader settings, keeping every other line. Writes nothing when
+    they're already set."""
     if not shutil.which("rpi-eeprom-config"):
         raise RuntimeError("rpi-eeprom-config not found: sudo apt install rpi-eeprom")
     cur = subprocess.run(["rpi-eeprom-config"], capture_output=True, text=True,
                          timeout=30, check=True).stdout
     if not cur.strip():
         raise RuntimeError("couldn't read the current bootloader settings")
-    settings = eeprom_wanted(halt_only)
     new = eeprom_with_settings(cur, settings)
     wanted = ", ".join(f"{k}={v}" for k, v in settings.items())
     if new.strip() == cur.strip():
@@ -3797,6 +3804,168 @@ def set_wol(on):
 
 
 # --------------------------------------------------------------------------- #
+#  Turn on by itself at a set time (Pi 5 clock wake alarm)
+#  The Raspberry Pi 5's real-time clock can switch the board back on from its
+#  low-power off state (about 3 mA) at a set time. The firmware needs
+#  POWER_OFF_ON_HALT=1 and WAKE_ON_GPIO=0 for it (Raspberry Pi documentation, RTC).
+#  An alarm only rings once, so pi5-wake-alarm.service sets the next one at every
+#  boot and again at shutdown (in case the clock or the settings changed).
+# --------------------------------------------------------------------------- #
+WAKE_CFG = "/etc/pi5-energyplan/wake.json"
+WAKE_SERVICE = "pi5-wake-alarm.service"
+WAKE_UNIT_PATH = "/etc/systemd/system/" + WAKE_SERVICE
+RTC_ALARM = "/sys/class/rtc/rtc0/wakealarm"
+DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+WAKE_UNIT = f"""[Unit]
+Description=Turn the Pi on by itself at the set time (Pi 5 Energy Plan)
+After=time-sync.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 {INSTALLED_SCRIPT} --wake-alarm-set
+ExecStop=/usr/bin/python3 {INSTALLED_SCRIPT} --wake-alarm-set
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def load_wake_cfg():
+    try:
+        with open(WAKE_CFG) as f:
+            c = json.load(f)
+    except (OSError, ValueError):
+        c = {}
+    return {"enabled": bool(c.get("enabled")), "time": c.get("time", "14:00"),
+            "days": c.get("days", list(range(7)))}
+
+
+def validate_wake_cfg(c):
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(c.get("time", "")).strip())
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise ValueError("Time: HH:MM, e.g. 14:00")
+    days = c.get("days", list(range(7)))
+    if not isinstance(days, list) or not days or \
+            any(not isinstance(d, int) or not 0 <= d <= 6 for d in days):
+        raise ValueError("Days: a list of 0 (Monday) to 6 (Sunday), at least one")
+    return {"enabled": bool(c.get("enabled", True)),
+            "time": f"{int(m.group(1)):02d}:{m.group(2)}", "days": sorted(set(days))}
+
+
+def next_wake(cfg, now=None):
+    """The next time (local) the Pi should turn on, at least 2 minutes from now."""
+    import datetime
+    now = now or datetime.datetime.now()
+    hh, mm = (int(x) for x in cfg["time"].split(":"))
+    for add in range(8):
+        day = (now + datetime.timedelta(days=add)).replace(hour=hh, minute=mm, second=0,
+                                                           microsecond=0)
+        if day.weekday() in cfg["days"] and day - now >= datetime.timedelta(minutes=2):
+            return day
+    return None
+
+
+def days_text(days):
+    if len(days) == 7:
+        return "every day"
+    if days == [0, 1, 2, 3, 4]:
+        return "Monday to Friday"
+    return ", ".join(DAY_NAMES[d] for d in days)
+
+
+def set_rtc_alarm(when=None):
+    """Set (a datetime) or clear (None) the clock's wake alarm."""
+    write(RTC_ALARM, 0)                    # a new alarm needs the old one cleared
+    if when is not None:
+        write(RTC_ALARM, int(when.timestamp()))
+
+
+def wake_alarm_set():
+    """--wake-alarm-set (the service, at boot and at shutdown): the next alarm."""
+    cfg = load_wake_cfg()
+    if not cfg["enabled"]:
+        set_rtc_alarm(None)
+        return "Auto power-on is off"
+    when = next_wake(cfg)
+    set_rtc_alarm(when)
+    return f"Next power-on: {when:%a %d %b %H:%M}"
+
+
+def wake_summary():
+    cfg = load_wake_cfg()
+    if not cfg["enabled"]:
+        return "off"
+    when = next_wake(cfg)
+    return (f"{days_text(cfg['days'])} at {cfg['time']}" +
+            (f" · next: {when:%a %H:%M}" if when else ""))
+
+
+def set_wake(value):
+    """--wake-at HH:MM | off | JSON (root)."""
+    cfg = load_wake_cfg()
+    if isinstance(value, str) and value.strip().lower() in ("off", "0", "false"):
+        new = dict(cfg, enabled=False)
+    elif isinstance(value, dict):
+        new = dict(cfg, enabled=True)    # giving a time means: turn it on
+        new.update({k: v for k, v in value.items() if k in ("enabled", "time", "days")})
+    else:
+        new = dict(cfg, enabled=True, time=value)
+    new = validate_wake_cfg(new)
+    if new["enabled"]:
+        if not BOARD["gpu"]:
+            raise RuntimeError("turning on at a set time needs the Raspberry Pi 5's clock")
+        if not os.path.exists(os.path.dirname(RTC_ALARM)):
+            raise RuntimeError("no real-time clock found (/sys/class/rtc/rtc0)")
+    write_json_atomic(WAKE_CFG, new)
+    msgs = []
+    if new["enabled"]:
+        install_copy()
+        if read(WAKE_UNIT_PATH) != WAKE_UNIT.strip():
+            write(WAKE_UNIT_PATH, WAKE_UNIT)
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+        subprocess.run(["systemctl", "enable", WAKE_SERVICE], capture_output=True)
+        msgs.append(f"The Pi turns on by itself {days_text(new['days'])} at {new['time']} "
+                    f"(when it's off). {wake_alarm_set()}.")
+        try:   # the firmware needs these for the clock to switch it on
+            msgs.append(eeprom_apply({"POWER_OFF_ON_HALT": "1", "WAKE_ON_GPIO": "0"}))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            msgs.append(f"Warning: bootloader not set ({e}). Needed: POWER_OFF_ON_HALT=1 "
+                        "and WAKE_ON_GPIO=0 (sudo rpi-eeprom-config --edit).")
+        if load_battery_cfg()["usb_5v_when_off"]:
+            msgs.append("Note: the 5 V outputs now turn off after shutdown: the clock can "
+                        "only switch the Pi on from that low-power state.")
+        msgs.append("Shut it down normally (menu → Shutdown, or sudo shutdown now); it "
+                    "needs power from the adapter or the X1202 while it's off. Try it once "
+                    "with More… → Auto power-on → Test (2 minutes).")
+    else:
+        set_rtc_alarm(None)
+        subprocess.run(["systemctl", "disable", WAKE_SERVICE], capture_output=True)
+        if os.path.exists(WAKE_UNIT_PATH):
+            os.remove(WAKE_UNIT_PATH)
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+        msgs.append("Auto power-on off.")
+    return msgs
+
+
+def wake_test(minutes=2):
+    """--wake-test: shut down now and turn on again in a few minutes."""
+    if not os.path.exists(os.path.dirname(RTC_ALARM)):
+        raise RuntimeError("no real-time clock found (/sys/class/rtc/rtc0)")
+    import datetime
+    when = datetime.datetime.now() + datetime.timedelta(minutes=minutes)
+    set_rtc_alarm(when)
+    try:
+        eeprom_apply({"POWER_OFF_ON_HALT": "1", "WAKE_ON_GPIO": "0"})
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        pass
+    os.sync()
+    subprocess.run(["shutdown", "-h", "now",
+                    f"Auto power-on test: turning on again at {when:%H:%M}"])
+    return f"Shutting down; it should turn on again at {when:%H:%M}"
+
+
+# --------------------------------------------------------------------------- #
 #  Privilege handling for the GUI
 # --------------------------------------------------------------------------- #
 def run_privileged(name, save_config):
@@ -5405,6 +5574,51 @@ class App:
                            and self.run_task("Battery guard removed", ["--uninstall-guard"],
                                              "removing the battery guard"))])
 
+        # --- auto power-on at a set time -----------------------------------------
+        if BOARD["gpu"]:
+            wcfg = load_wake_cfg()
+            box = section("Auto power-on", "The Pi turns on by itself at this time when "
+                                           "it's off (the Pi 5's clock). Now: " +
+                          wake_summary())
+            row = tk.Frame(box, bg=CARD)
+            row.pack(fill="x", pady=(4, 0))
+            self._label(row, "Time (24 h)", 9).pack(side="left")
+            vtime = tk.StringVar(value=wcfg["time"])
+            tk.Entry(row, textvariable=vtime, width=6, justify="center", bg="#3a3d45",
+                     fg=FG, insertbackground=FG, relief="flat",
+                     font=("DejaVu Sans", 10, "bold")).pack(side="right")
+            drow = tk.Frame(box, bg=CARD)
+            drow.pack(fill="x", pady=(4, 0))
+            vdays = []
+            for d, name in enumerate(DAY_NAMES):
+                v = tk.BooleanVar(value=d in wcfg["days"])
+                tk.Checkbutton(drow, text=name, variable=v, bg=CARD, fg=FG, selectcolor=BG,
+                               activebackground=CARD, activeforeground=FG,
+                               font=("DejaVu Sans", 8)).pack(side="left")
+                vdays.append(v)
+            ctl.update(wake_time=vtime, wake_days=vdays)
+
+            def wake_save():
+                c = {"enabled": True, "time": vtime.get().strip(),
+                     "days": [d for d, v in enumerate(vdays) if v.get()]}
+                try:
+                    validate_wake_cfg(c)
+                except ValueError as e:
+                    self.msg.config(text=f"✘ {e}", fg="#ef5350")
+                    self.root.bell()
+                    return
+                self.run_task("Auto power-on", ["--wake-at", json.dumps(c)],
+                              "saving the auto power-on", show="Auto power-on")
+            buttons(box, [("Save power-on time", wake_save),
+                          ("Power-on off", lambda: self.run_task(
+                              "Auto power-on", ["--wake-at", "off"],
+                              "turning the auto power-on off")),
+                          ("Test (2 minutes)", lambda: messagebox.askyesno(
+                              "Test auto power-on",
+                              "Shut down now and turn on again by itself in 2 minutes?")
+                           and self.run_task("Auto power-on test", ["--wake-test", "2"],
+                                             "shutting down for the test"))])
+
         # --- Wake-on-LAN ---------------------------------------------------------
         box = section("Wake-on-LAN", "Turn the Pi on from your phone or PC with a network "
                                      "cable. Now: " + wol_summary())
@@ -5568,7 +5782,7 @@ def update_root():
         changed = True
     reload_needed = False
     for path, unit in ((SERVICE_PATH, SERVICE_UNIT), (GUARD_UNIT_PATH, GUARD_UNIT),
-                       (POWER_UNIT_PATH, POWER_UNIT)):
+                       (POWER_UNIT_PATH, POWER_UNIT), (WAKE_UNIT_PATH, WAKE_UNIT)):
         if os.path.exists(path) and read(path) != unit.strip():
             write(path, unit)
             reload_needed = True
@@ -5953,6 +6167,8 @@ def print_status():
         print(f"Pi power    : {fmt_pmic(read_pmic())}")
     if BOARD["gpu"]:
         print(f"Power limit : {power_limit_line()}")
+    if BOARD["gpu"]:
+        print(f"Auto on     : {wake_summary()}")
     print(f"Wake-on-LAN : {wol_summary()}")
     print(f"Storage     : {storage_line()}")
 
@@ -6099,6 +6315,13 @@ def main():
                     help="live battery readout in the terminal (every 3 s)")
     ap.add_argument("--monitor", nargs="?", type=float, const=3, metavar="SECONDS",
                     help="full UPS and Pi report in the terminal, refreshed every 3 s")
+    ap.add_argument("--wake-at", metavar="HH:MM|off|JSON",
+                    help="Pi 5: turn on by itself at this time (every day; JSON "
+                         '\'{"time": "14:00", "days": [0,1,2,3,4]}\' for some days, '
+                         "0 = Monday); off = never (sudo)")
+    ap.add_argument("--wake-test", nargs="?", type=int, const=2, metavar="MINUTES",
+                    help="shut down now and turn on again in 2 minutes, to try it (sudo)")
+    ap.add_argument("--wake-alarm-set", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--wol", nargs="?", const="info", choices=["info", "on", "off"],
                     help="Wake-on-LAN: show what to put in a Wake-on-LAN app (info), or "
                          "turn it on / off (sudo)")
@@ -6235,6 +6458,20 @@ def main():
         try:
             print(eeprom_setup())
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            sys.exit(f"Error: {e}")
+        return
+    if args.wake_at is not None or args.wake_test is not None or args.wake_alarm_set:
+        if os.geteuid() != 0:
+            sys.exit("Needs root: run with sudo")
+        try:
+            if args.wake_alarm_set:
+                print(wake_alarm_set())
+            elif args.wake_test is not None:
+                print(wake_test(max(1, args.wake_test)))
+            else:
+                v = args.wake_at.strip()
+                print("\n".join(set_wake(json.loads(v) if v.startswith("{") else v)))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
             sys.exit(f"Error: {e}")
         return
     if args.wol:

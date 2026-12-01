@@ -116,6 +116,8 @@ uninstall() {
             say "Removing the background services"
             python3 "$DEST" --storage-tune undo || true
             python3 "$DEST" --power-limit off >/dev/null 2>&1 || true
+            [ -f /etc/systemd/system/pi5-wake-alarm.service ] && \
+                { python3 "$DEST" --wake-at off >/dev/null 2>&1 || true; }
             if [ -f /etc/systemd/system/pi5-wake-on-lan.service ]; then
                 systemctl disable pi5-wake-on-lan.service >/dev/null 2>&1 || true
                 rm -f /etc/systemd/system/pi5-wake-on-lan.service
