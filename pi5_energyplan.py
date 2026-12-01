@@ -654,6 +654,26 @@ def _read_pld_gpiod():
         return None
 
 
+def short_eta(b, g=None):
+    """Time left on battery (to the safe shutdown when the guard is on) or to full /
+    to the charge limit, short enough for the panel icon: "2h10", "45m", or ""."""
+    if not b.get("ok") or b.get("rate") is None:
+        return ""
+    soc, rate, d = b["soc"], b["rate"], Battery.DEADBAND
+    guard = g if g and g.get("enabled") else None
+    if b["on_battery"] and rate < -d:
+        h = max(0.0, soc - (guard["min"] if guard else 0)) / -rate
+    elif b.get("charging") and rate > d:
+        target = guard["max"] if guard and guard.get("max", 100) < 100 else 100
+        h = max(0.0, target - soc) / rate
+    else:
+        return ""
+    if h > 48:
+        return ">2d"
+    mins = max(1, round(h * 60))
+    return f"{mins}m" if mins < 60 else f"{mins // 60}h{mins % 60:02d}"
+
+
 def fmt_hours(h):
     if h > 48:
         return "more than 48 h"
@@ -931,7 +951,15 @@ def read_pmic():
 DEFAULT_BATTERY_CFG = {"enabled": False, "max": 80, "min": 20,
                        "outage_minutes": 0, "warn_minutes": 1,
                        "saver_enabled": False, "saver_below": 50, "saver_plan": "Underclock",
-                       "usb_5v_when_off": False}
+                       "usb_5v_when_off": False, "gauge_recal": "boot"}
+# Re-estimating the fuel gauge's % from the cell voltage (MAX17048 QuickStart), only
+# while the battery isn't charging (charging lifts the voltage): "off" = only when the
+# % is far off, "boot" = also once after every boot, "5min" = also every 5 minutes when
+# the % has drifted 5 points or more from the voltage.
+GAUGE_RECAL_CHOICES = [("off", "Only when it's far off"), ("boot", "At every boot"),
+                       ("5min", "Every 5 minutes")]
+GAUGE_RECAL_DRIFT = 5            # points from the voltage before a 5-minute re-estimate
+GAUGE_SETTLE_S = {"battery": 60, "paused": 300}   # rest this long first
 SAVER_PLANS = [("Underclock", "Underclock · 1.5 GHz · powersave"),
                ("Eco", "Eco · 1.8 GHz · conservative")]
 # 0.25 = 15 s: "shut down when the power goes", with a short debounce for glitches
@@ -967,6 +995,8 @@ def validate_battery_cfg(cfg):
     if c["saver_plan"] not in [p for p, _ in SAVER_PLANS]:
         raise ValueError("Unknown battery saver plan")
     c["usb_5v_when_off"] = bool(c["usb_5v_when_off"])
+    if c["gauge_recal"] not in [k for k, _ in GAUGE_RECAL_CHOICES]:
+        raise ValueError("gauge_recal: off, boot or 5min")
     return c
 
 
@@ -1395,6 +1425,8 @@ def battery_guard():
     saver_count = 0   # readings in a row that want the saver (a glitch isn't enough)
     volt_high = False
     gauge_reset_at = 0.0
+    recal_done, gauge_recal_at = False, 0.0   # "at every boot" = once per guard start
+    rest_since, rest_kind = None, None
     tick = 0
     for old in OLD_CHARGE_PIN_FILES:  # forget what the older, faulty checks learned
         try:
@@ -1441,6 +1473,34 @@ def battery_guard():
                 elif saver and (b["ac"] == 1 or not cfg["saver_enabled"]):
                     log(f"Battery saver OFF: back to {restore_plan()}")
                     saver = None
+
+            # Re-estimate the % from the voltage as chosen in the UPS settings, once
+            # the battery has rested: on battery for a minute, or charging paused
+            # for 5 minutes (the voltage drops back slowly after charging)
+            rest = "battery" if b["ok"] and b["ac"] == 0 else \
+                "paused" if b["ok"] and charging is False else None
+            rest_since = (rest_since or now) if rest and rest == rest_kind else \
+                (now if rest else None)
+            rest_kind = rest
+            if rest and now - rest_since >= GAUGE_SETTLE_S[rest] and \
+                    cfg["gauge_recal"] != "off":
+                drift = abs(b["soc"] - b["volt_soc"])
+                due = (cfg["gauge_recal"] in ("boot", "5min") and not recal_done) or \
+                    (cfg["gauge_recal"] == "5min" and now - gauge_recal_at >= 300 and
+                     drift >= GAUGE_RECAL_DRIFT)
+                if due:
+                    try:
+                        bat.quick_start()
+                        after = bat.read()
+                        log(f"Fuel gauge re-estimated from the voltage "
+                            f"({dict(GAUGE_RECAL_CHOICES)[cfg['gauge_recal']].lower()}): "
+                            f"{b['soc']:.0f}% → "
+                            + (f"{after['soc']:.0f}%" if after["ok"] else "?")
+                            + f" at {b['volt']:.2f} V")
+                    except (OSError, RuntimeError) as e:
+                        log(f"Fuel gauge re-estimate failed: {e}")
+                    recal_done, gauge_recal_at = True, now
+                    b = bat.read()
 
             # The fuel gauge's % far from what the cell voltage says, for minutes,
             # while not charging: let it estimate again (at most every 6 hours)
@@ -1854,34 +1914,49 @@ SNI_XML = """<node><interface name="org.kde.StatusNotifierItem">
 <property name="IconPixmap" type="a(iiay)" access="read"/>
 <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
 <property name="ItemIsMenu" type="b" access="read"/>
+<property name="XAyatanaLabel" type="s" access="read"/>
+<property name="XAyatanaLabelGuide" type="s" access="read"/>
 <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
 <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
 <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
 <method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
 <signal name="NewIcon"/><signal name="NewToolTip"/>
+<signal name="XAyatanaNewLabel"><arg type="s"/><arg type="s"/></signal>
 </interface></node>"""
 ICON_SIZE = 64
 AUTOSTART = os.path.expanduser("~/.config/autostart/pi5-battery-tray.desktop")
 
 
-def battery_icon_svg(b):
+def battery_icon_svg(b, eta=""):
+    """The panel icon: the % with one decimal on top, the time left (or to full) under
+    it (yellow with a ⚡ while charging), and a level bar at the bottom."""
     s = ICON_SIZE
     if not b["ok"]:
         text, soc, col, bolt = "?", 0, "#9aa0a6", False
     else:
         soc = b["soc"]
-        text, col, bolt = f"{soc:.0f}", battery_color(soc), b["charging"]
-    fs, ls = (46, 0) if len(text) < 3 else (34, -3)
-    bolt_svg = ('<path d="M52 0 L44 16 H50 L46 30 L60 11 H53 L58 0 Z" fill="#ffd54f" '
-                'stroke="#000" stroke-width="1.5"/>' if bolt else "")
+        text = "100" if soc >= 99.95 else f"{soc:.1f}"
+        col, bolt = battery_color(soc), b["charging"]
+    top_y, top_fs = (30, 26) if eta or bolt else (42, 30)
+    lines = [f'<text x="32" y="{top_y}" font-family="DejaVu Sans" font-weight="bold" '
+             f'font-size="{top_fs}" text-anchor="middle" letter-spacing="-1.5" '
+             'fill="#ffffff" stroke="#000000" stroke-width="2.5" paint-order="stroke" '
+             f'stroke-linejoin="round">{text}</text>']
+    if bolt:
+        lines.append('<path d="M9 33 L4 44 H8 L5 53 L14 40 H9 L13 33 Z" fill="#ffd54f" '
+                     'stroke="#000" stroke-width="1.2"/>')
+    if eta:
+        x, anchor = (38, "middle") if bolt else (32, "middle")
+        lines.append(f'<text x="{x}" y="51" font-family="DejaVu Sans" font-weight="bold" '
+                     f'font-size="19" text-anchor="{anchor}" letter-spacing="-1" '
+                     f'fill="{"#ffd54f" if bolt else "#ffffff"}" stroke="#000000" '
+                     'stroke-width="2.2" paint-order="stroke" stroke-linejoin="round">'
+                     f'{eta}</text>')
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{s}" height="{s}" viewBox="0 0 64 64">
-<text x="32" y="46" font-family="DejaVu Sans" font-weight="bold" letter-spacing="{ls}"
- font-size="{fs}" text-anchor="middle" fill="#ffffff" stroke="#000000" stroke-width="2.5"
- paint-order="stroke" stroke-linejoin="round">{text}</text>
-{bolt_svg}
-<rect x="3" y="50" width="58" height="12" rx="3" fill="#000000" fill-opacity="0.55"
- stroke="#ffffff" stroke-width="2"/>
-<rect x="6" y="53" width="{max(0.0, 52 * soc / 100):.1f}" height="6" rx="1" fill="{col}"/>
+{chr(10).join(lines)}
+<rect x="3" y="56" width="58" height="7" rx="2" fill="#000000" fill-opacity="0.55"
+ stroke="#ffffff" stroke-width="1.5"/>
+<rect x="5" y="58" width="{max(0.0, 54 * soc / 100):.1f}" height="3" rx="1" fill="{col}"/>
 </svg>"""
 
 
@@ -1899,7 +1974,7 @@ def render_argb(svg):
         if not pb.get_has_alpha():
             pb = pb.add_alpha(False, 0, 0, 0)
     except Exception:  # noqa: BLE001  (no SVG support: plain level bar)
-        m = re.search(r'width="([\d.]+)" height="6" rx="1" fill="#(\w{6})"', svg)
+        m = re.search(r'width="([\d.]+)" height="3" rx="1" fill="#(\w{6})"', svg)
         w = int(float(m.group(1)) * s / 64) if m else 0
         r, g, bl = (int(m.group(2)[i:i + 2], 16) for i in (0, 2, 4)) if m else (150,) * 3
         out = bytearray(s * s * 4)
@@ -1931,7 +2006,8 @@ def run_tray():
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     bat = Battery()
-    st = {"pixmap": b"", "title": "Battery", "text": "Reading UPS…", "key": None}
+    st = {"pixmap": b"", "title": "Battery", "text": "Reading UPS…", "key": None,
+          "label": ""}
 
     def esc(t):
         return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -1947,6 +2023,8 @@ def run_tray():
             "ToolTip": GLib.Variant("(sa(iiay)ss)", ("", [], esc(st["title"]),
                                                     esc(st["text"]))),
             "ItemIsMenu": GLib.Variant("b", False),
+            "XAyatanaLabel": GLib.Variant("s", st["label"]),
+            "XAyatanaLabelGuide": GLib.Variant("s", "100.0% · 00h00"),
         }
         return values.get(prop)
 
@@ -1964,9 +2042,10 @@ def run_tray():
     node = Gio.DBusNodeInfo.new_for_xml(SNI_XML)
     bus.register_object("/StatusNotifierItem", node.interfaces[0], method, get_prop, None)
 
-    def emit(sig):
+    def emit(sig, args=None):
         try:
-            bus.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", sig, None)
+            bus.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", sig,
+                            args)
         except GLib.Error:
             pass
 
@@ -1975,16 +2054,22 @@ def run_tray():
     def update():
         windows[:] = [w for w in windows if w.poll() is None]   # reap closed windows
         b = bat.read()
+        eta = short_eta(b, read_guard_status()) if b["ok"] else ""
         if b["ok"]:
-            title = f"Battery {b['soc']:.0f}% · {b['state']}"
+            title = f"Battery {b['soc']:.1f}% · {b['state']}"
             text = "\n".join(x for x in (b["eta"], f"{b['volt']:.2f} V per cell",
                                          "Click: open Energy Plan") if x)
-            key = (round(b["soc"]), b["charging"], True)
+            key = (f"{b['soc']:.1f}", b["charging"], eta)
+            label = f"{b['soc']:.1f}%" + (f" · {eta}" if eta else "")
         else:
-            title, text, key = "Battery: UPS not found", b["error"], (None, False, False)
+            title, text, key = "Battery: UPS not found", b["error"], (None, False, "")
+            label = "?"
         if key != st["key"]:
-            st["key"], st["pixmap"] = key, render_argb(battery_icon_svg(b))
+            st["key"], st["pixmap"] = key, render_argb(battery_icon_svg(b, eta))
             emit("NewIcon")
+        if label != st["label"]:        # panels that show a text next to tray icons
+            st["label"] = label
+            emit("XAyatanaNewLabel", GLib.Variant("(ss)", (label, "100.0% · 00h00")))
         if (title, text) != (st["title"], st["text"]):
             st["title"], st["text"] = title, text
             emit("NewToolTip")
@@ -4085,7 +4170,7 @@ class App:
             return
         g = read_guard_status()
         col = battery_color(b["soc"])
-        self.bat_pct.config(text=f"{b['soc']:.0f}%", fg=col)
+        self.bat_pct.config(text=f"{b['soc']:.1f}%", fg=col)
         self.bat_bar.create_rectangle(0, 0, 250 * b["soc"] / 100, 12, fill=col, width=0)
         if g and g.get("enabled") and g["max"] < 100:   # mark the charge limit
             x = 250 * g["max"] / 100
@@ -4259,6 +4344,16 @@ class App:
                          "the battery. Takes effect after a reboot.", 8, MUTED,
                     wraplength=380, justify="left").pack(anchor="w")
 
+        # Fuel gauge re-estimates from the voltage
+        recal_lbl = dict(GAUGE_RECAL_CHOICES)
+        vrecal = tk.StringVar(value=recal_lbl.get(cfg["gauge_recal"], recal_lbl["boot"]))
+        menu("Recalibrate the battery % from the voltage", vrecal, GAUGE_RECAL_CHOICES)
+        self._label(win, "Only while it isn't charging (charging lifts the voltage): on "
+                         "battery after a minute, or after 5 minutes with charging paused. "
+                         "'Every 5 minutes' only re-estimates when the % has drifted 5 "
+                         "points or more.", 8, MUTED, wraplength=380,
+                    justify="left").pack(anchor="w")
+
         # Battery saver
         vsaver_on = tk.BooleanVar(value=cfg["saver_enabled"] or not os.path.exists(BATTERY_CFG))
         vsaver = tk.IntVar(value=step5(cfg["saver_below"], 15, 100, 50))
@@ -4346,7 +4441,8 @@ class App:
                    "warn_minutes": [m for m, l in WARN_CHOICES if l == vwarn.get()][0],
                    "saver_enabled": vsaver_on.get(), "saver_below": vsaver.get(),
                    "saver_plan": [p for p, l in saver_choices if l == vsplan.get()][0],
-                   "usb_5v_when_off": vusb.get() == usb_lbl[True]}
+                   "usb_5v_when_off": vusb.get() == usb_lbl[True],
+                   "gauge_recal": [k for k, l in GAUGE_RECAL_CHOICES if l == vrecal.get()][0]}
             if self.blocked("UPS settings", lock_during_test=False):
                 return
             self.set_busy("saving UPS settings")

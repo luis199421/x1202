@@ -605,6 +605,40 @@ class TestUps(Base):
         self.assertEqual(hw()["soc"], 86)
         self.assertFalse(any(c.startswith("shutdown -h") for c in calls()))
 
+    def test_gauge_recalibration_setting(self):
+        """UPS settings: re-estimate the % from the voltage at boot or every 5 minutes."""
+        ep = self.ep
+        self.assertEqual(ep.validate_battery_cfg({})["gauge_recal"], "boot")
+        with self.assertRaises(ValueError):
+            ep.validate_battery_cfg({"gauge_recal": "always"})
+        # every 5 minutes: once after a minute on battery, then only when it drifted
+        hw(pld=0, soc=57, volt=3.92, qs_soc=67)
+        state = {}
+
+        def drift():
+            state["after_first"] = hw().get("quickstarts", 0)
+            hw(soc=60, qs_soc=69)                        # drifted again (9 points)
+        steps = [None] * 30 + [drift] + [None] * 140      # 90 s, then 7 minutes
+        self.run_guard({"enabled": True, "min": 10, "gauge_recal": "5min"}, steps)
+        self.assertEqual(state["after_first"], 1)
+        self.assertEqual(hw()["quickstarts"], 2)          # not every 5 min: only drifted
+        self.assertEqual(hw()["soc"], 69)
+
+    def test_gauge_recalibration_waits_for_rest(self):
+        ep = self.ep
+        # at boot, but charging: the voltage is lifted, so it waits
+        hw(pld=1, soc=40, volt=4.10, qs_soc=95)
+        self.run_guard({"enabled": True, "max": 100, "gauge_recal": "boot"}, [None] * 60)
+        self.assertEqual(hw().get("quickstarts", 0), 0)
+        # on battery: once, after a minute, and only once per boot
+        hw(pld=0, volt=3.92, qs_soc=67)
+        self.run_guard({"enabled": True, "min": 10, "gauge_recal": "boot"}, [None] * 120)
+        self.assertEqual(hw()["quickstarts"], 1)
+        # "only when it's far off": nothing for a small drift
+        hw(soc=60, qs_soc=67)
+        self.run_guard({"enabled": True, "min": 10, "gauge_recal": "off"}, [None] * 120)
+        self.assertEqual(hw()["quickstarts"], 1)
+
     def test_gauge_doubt_only_when_not_charging(self):
         ep = self.ep
         ep.time = Clock(lambda: None)
@@ -622,6 +656,25 @@ class TestUps(Base):
         self.assertGreater(b["volt_soc"], 85)
         hw(soc=88)                                       # fits again
         self.assertFalse(bat.read()["gauge_doubt"])
+
+    def test_panel_icon_shows_decimal_and_time(self):
+        ep = self.ep
+        g = {"enabled": True, "min": 20, "max": 80}
+        on_batt = {"ok": True, "soc": 56.7, "rate": -10.0, "on_battery": True,
+                   "charging": False}
+        self.assertEqual(ep.short_eta(on_batt, g), "3h40")       # to the 20 % shutdown
+        self.assertEqual(ep.short_eta(on_batt), "5h40")          # guard off: to empty
+        charging = {"ok": True, "soc": 70.0, "rate": 20.0, "on_battery": False,
+                    "charging": True}
+        self.assertEqual(ep.short_eta(charging, g), "30m")       # to the 80 % limit
+        self.assertEqual(ep.short_eta(dict(charging, rate=None)), "")   # estimating
+        self.assertEqual(ep.short_eta(dict(on_batt, rate=-0.5)), ">2d")
+        svg = ep.battery_icon_svg(on_batt, "3h40")
+        self.assertIn(">56.7</text>", svg)
+        self.assertIn(">3h40</text>", svg)
+        svg = ep.battery_icon_svg(charging, "30m")
+        self.assertIn('fill="#ffd54f"', svg)                     # ⚡ and a yellow time
+        self.assertIn(">100</text>", ep.battery_icon_svg(dict(on_batt, soc=100.0)))
 
     def test_gauge_reset_command(self):
         hw(pld=1, soc=18, volt=4.10, qs_soc=89)
@@ -3026,7 +3079,7 @@ class TestGui(Base):
             self.assertEqual(app.stat["Saved plan"].cget("text"), "Cool")
             self.assertEqual(app.stat["Governor"].cget("text"), "schedutil · Cool")
             self.assertIn("52.3", app.temp_lbl.cget("text"))
-            self.assertEqual(app.bat_pct.cget("text"), "76%")
+            self.assertEqual(app.bat_pct.cget("text"), "76.5%")
             self.assertEqual(app.buttons["Cool"].cget("bg"), ep.PLANS["Cool"]["color"])
             app.open_ups_settings()
             app.root.update()
@@ -3368,7 +3421,8 @@ class TestTray(Base):
                                   None, Gio.DBusCallFlags.NONE, 3000, None)
                 return r.unpack()[0]
             tip = prop("ToolTip")
-            self.assertEqual(tip[2], "Battery 76% · Plugged in")
+            self.assertEqual(tip[2], "Battery 76.5% · Plugged in")
+            self.assertEqual(prop("XAyatanaLabel"), "76.5%")   # text panels can show
             icon = prop("IconPixmap")
             self.assertEqual(icon[0][:2], (64, 64))
             self.assertEqual(len(icon[0][2]), 64 * 64 * 4)

@@ -315,6 +315,12 @@ board. The script talks to it through:
   the chip estimate again by itself (at most every 6 hours), and a "critical" warning
   goes by the voltage instead. A low % only shuts the Pi down when the voltage is low
   too (below 3.80 V), so a confused gauge can't shut down a full battery.
+* **Regular re-estimates** (UPS settings → *Recalibrate the battery % from the voltage*):
+  **at every boot** (the default) or **every 5 minutes**. Always only while the battery
+  isn't charging, because charging lifts the voltage: on battery after a minute, or
+  after 5 minutes with charging paused by the charge limit. Every 5 minutes only acts
+  when the % has drifted 5 points or more from the voltage, so the gauge isn't reset
+  for nothing.
 * **Time left on battery** or **time until full**. The board has no current sensor,
   so the script works this out from how fast the % changes over the last 5 minutes. It
   also uses the MAX17048's own charge-rate register when the chip has one. It shows
@@ -328,8 +334,12 @@ board. The script talks to it through:
 Three places show this:
 
 * the Energy Plan window,
-* the **panel icon** (`--install-tray`): a battery icon showing %, a level bar and ⚡
-  while charging. Hover over it for details; click it to open the window.
+* the **panel icon** (`--install-tray`): the % with one decimal (`56.7`), under it the
+  **time left** on battery (to the safe shutdown when protection is on, e.g. `2h10`) or
+  the time to full / to the charge limit while charging (yellow, with ⚡), and a level
+  bar. Panels that show a text next to tray icons also get `56.7% · 2h10`. Hover over it
+  for details; click it to open the window. The time appears once the % has changed for
+  a couple of minutes (it's worked out from how fast it changes).
 * the terminal: `--battery` prints one line every 3 seconds, and `--monitor` shows a
   full UPS and Pi report that refreshes in place (like Geekworm's `qtx120xTerminal.py`).
 
@@ -673,6 +683,7 @@ After `install.sh`, you can write `pi5_energyplan.py` instead of
 | `saver_below` | 15–100 (100 = as soon as power goes out) | 50 |
 | `saver_plan` | `"Underclock"` or `"Eco"` | `"Underclock"` |
 | `usb_5v_when_off` | `true` = 5 V outputs stay on after shutdown (`POWER_OFF_ON_HALT=0`) | `false` |
+| `gauge_recal` | Re-estimate the battery % from the cell voltage: `"off"` (only when it's far off), `"boot"` (also once after every boot), `"5min"` (also every 5 minutes when it drifted 5 points or more). Only while not charging | `"boot"` |
 
 ---
 
@@ -869,7 +880,7 @@ The installer test for the menu entry and panel icon needs a throwaway user:
 `sudo INSTALL_TEST_USER=someuser sh tests/run_sim_tests.sh`. To run some tests only:
 `sudo TESTS="TestUps TestNothingTwice" sh tests/run_sim_tests.sh`.
 
-The 152 tests cover:
+The 155 tests cover:
 
 * **Plans:** applying each kind of plan, the live sysfs changes and governor fallback,
   `config.txt` editing (backup, commenting out conflicting lines, only `[all]`/`[pi5]`
@@ -877,7 +888,10 @@ The 152 tests cover:
   `--set-governor`, `--set-fan` and `--update`.
 * **Battery:** reading and clamping, time-left and time-to-full estimates, UPS-settings
   validation.
-* **Fuel gauge check:** the voltage curve; a % far from the voltage is only doubted while
+* **Panel icon:** the % with one decimal, the short time left / to full / to the limit,
+  and ">2d" or nothing while estimating.
+* **Fuel gauge check:** the regular re-estimate (at boot once, every 5 minutes only
+  after a drift, never while charging, nothing with "off" for a small drift); the voltage curve; a % far from the voltage is only doubted while
   not charging; the guard re-estimates it once (not every loop) and never shuts down a
   full battery on a confused 18 %; `--gauge-reset`; the window's note and button, and no
   false "critical" warning.
